@@ -55,6 +55,13 @@ private func gameMenuItems() -> [UIMenuElement] {
         }
     }
     if !placed { items.insert(UIMenu(options: .displayInline, children: [layout]), at: 0) }
+    if PrewarmUpload.available {
+        let upload = UIAction(title: PrewarmUpload.label, state: PrewarmUpload.enabled ? .on : .off) { _ in
+            PrewarmUpload.setEnabled(!PrewarmUpload.enabled)
+        }
+        upload.subtitle = PrewarmUpload.detail
+        items.append(UIMenu(options: .displayInline, children: [upload]))
+    }
     items.append(Unmanaged<UIMenu>.fromOpaque(dm_quit_menu()).takeRetainedValue())   // Quit <game>, last and on its own: it opens the quit prompt (front_ios.m)
     return items
 }
