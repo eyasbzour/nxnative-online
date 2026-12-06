@@ -3,12 +3,17 @@
 // The guest's Context and Connection objects are keys of a host registry: the SDK's private fields are never read or written.
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // nn::ssl results the backend returns (module 123): Horizon's numbers, as the SDK's callers compare them
 enum { DM_SSL_OK = 0, DM_SSL_FAIL = 0x2a2, DM_SSL_BAD_POINTER = 0xe27b,
        DM_SSL_NO_SOCKET = 0xce7b, DM_SSL_BAD_SOCKET = 0xd47b,
        DM_SSL_WOULD_BLOCK = 0x1987b, DM_SSL_TIMEOUT = 0x19a7b };
+// nn::ssl::BuiltInManager in online mode: the firmware's CertStore (ssl_TrustedCerts.bdf under DM_SYSTEM_DATA_DIR or DM_SYSTEM_DIR/sysdata), or an online provider's
+// stand-in CA (online_provider.h builtin_ca) when there is no store file at all
+uint32_t dm_ssl_builtin_size(unsigned *out, const uint32_t *ids, unsigned count);
+uint32_t dm_ssl_builtin_certificates(void **out, uint8_t *buffer, unsigned capacity, const uint32_t *ids, unsigned count);
 uint32_t dm_ssl_finalize(void);
 uint32_t dm_ssl_context_create(void *object, unsigned version);
 uint32_t dm_ssl_context_destroy(void *object);

@@ -102,8 +102,7 @@ HLE_FORCE("_ZN2nn8irsensor30GetImageTransferProcessorStateEPNS0_27ImageTransferP
 
 // ---------- ssl: features not implemented by hle_ssl.c stay cut in all modes ----------
 HLE_FORCE("_ZN2nn3ssl7Context9ImportCrlEPmPKcj", "SSL (cut)", Result, h_ssl_ImpCrl, void *self, uint64_t *id, const char *a, unsigned n) { (void)self; (void)a; (void)n; if (id) *id = 0; return RES_FAIL; }
-HLE_FORCE("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS0_26BuiltInCertificateInfoBaseEPhjPNS0_15CaCertificateIdEj", "SSL (cut)", Result, h_ssl_Certs,
-          void **out, uint8_t *buf, unsigned bn, void *ids, unsigned n) { (void)buf; (void)bn; (void)ids; (void)n; if (out) *out = NULL; return RES_FAIL; }
+// BuiltInManager::GetBuiltInCertificates (BuiltInCertificateInfoBase overload): hle_ssl.c
 
 // ---------- nifm / nsd: offline unless DM_NETWORK=lan, which reports the host interface and opens nothing offline ----------
 HLE_FORCE("_ZN2nn4nifm19SetLocalNetworkModeEb", "offline: ignored; network mode: marks local network mode active", void, h_nifm_LocalMode, unsigned on) { dm_nifm_set_local_mode((on & 0xff) != 0); }

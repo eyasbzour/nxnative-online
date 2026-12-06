@@ -8,6 +8,7 @@
 #include "hle.h"
 #include "hle_net.h"
 #include "net_socket.h"
+#include "online_provider.h"
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dns_sd.h>
@@ -35,6 +36,20 @@ _Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
 _Static_assert(sizeof(nx_addrinfo) == 48 && offsetof(nx_addrinfo, addr) == 24 && offsetof(nx_addrinfo, next) == 40, "Horizon AddrInfo");
 _Static_assert(sizeof(nx_addrinfo_sdk4) == 48 && offsetof(nx_addrinfo_sdk4, addr) == 32, "SDK 4 addrinfo");
 _Static_assert(sizeof(nx_hostent) == 32 && offsetof(nx_hostent, addresses) == 24, "Horizon hostent");
+
+// ---------- an online provider's DNS policy (online_provider.h) ----------
+// The name a non-numeric lookup asks the system for, or the IPv4 literal the provider answers with. 0, or RES_NO_ADDRESS when the provider refuses the name.
+// Without a provider every name goes to the system's DNS (Nextendo's, hle_nextendo_routes.c, routes its service names and refuses the rest in Nextendo mode)
+static int res_policy(const char *host, char routed[INET_ADDRSTRLEN], const char **lookup) {
+    *lookup = host;
+    const dm_online_provider *provider = dm_online_provider_get();
+    if (!provider || !provider->resolve) return 0;
+    int policy = provider->resolve(host, routed, INET_ADDRSTRLEN);
+    struct in_addr literal;
+    if (policy < 0 || policy > 1 || (policy == 1 && (!memchr(routed, 0, INET_ADDRSTRLEN) || inet_pton(AF_INET, routed, &literal) != 1))) return RES_NO_ADDRESS;
+    if (policy == 1) *lookup = routed;
+    return 0;
+}
 
 // ---------- the query: one job per lookup ----------
 // The job lives until the waiting caller and the queue have both let go of it. Only the queue touches the service reference and the answers before `done`; the caller reads
@@ -114,6 +129,10 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
     if (!dm_net_online_enabled()) return NX_ENETDOWN;
+    char routed[INET_ADDRSTRLEN] = {0};
+    int refused = res_policy(name, routed, &name);
+    if (refused) return refused;
+    if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }   // the provider's route
     dispatch_queue_t queue = res_queue();
     res_job *job = queue ? calloc(1, sizeof *job) : NULL;
     if (!job) return NX_ENOMEM;

@@ -76,7 +76,7 @@ static const dm_lan_hooks_t *net_lan_hooks(void) {
 static void net_read_mode(void) {
     const char *s = getenv("DM_NETWORK");
     if (s && !strcmp(s, "lan")) g_net_mode = DM_NET_LAN;
-    else if (s && !strcmp(s, "online")) g_net_mode = DM_NET_ONLINE;
+    else if (s && (!strcmp(s, "online") || !strcmp(s, "nextendo"))) g_net_mode = DM_NET_ONLINE;   // nextendo: online, with Nextendo's routing (dm_net_nextendo_enabled)
     else g_net_mode = DM_NET_OFF;
     if (g_net_mode == DM_NET_LAN) {
         const dm_lan_hooks_t *h = net_lan_hooks();
@@ -90,6 +90,15 @@ dm_net_mode_t dm_net_mode(void) {
     return g_net_mode;
 }
 int dm_net_enabled(void) { return dm_net_mode() != DM_NET_OFF; }
+int dm_net_nextendo_enabled(void) {
+    static _Atomic int v = -1; int r = atomic_load(&v);
+    if (r < 0) {
+        const char *s = getenv("DM_NETWORK"), *profile = getenv("DM_NEXTENDO_ROUTES");
+        r = dm_net_online_enabled() && ((s && !strcmp(s, "nextendo")) || (profile && *profile));
+        atomic_store(&v, r);
+    }
+    return r;
+}
 
 // Never call net_error while holding a host mutex: dm_sk_set_errno writes guest *__errno_location().
 static int net_error(int e) { dm_sk_set_errno(e); return -1; }

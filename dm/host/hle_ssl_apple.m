@@ -10,6 +10,7 @@
 #include "ssl_backend.h"
 #include "hle.h"
 #include "net_socket.h"
+#include "online_provider.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
@@ -60,6 +61,9 @@
 @property(nonatomic) uint64_t identifier;
 @property(nonatomic) DmTlsContext *context;
 @property(nonatomic) NSString *hostname;
+@property(nonatomic) NSString *peerName;      // the name the server's certificate must carry: the hostname, or a provider's mapping of it (online_provider.h tls_peer)
+@property(nonatomic) NSData *policyAnchor;    // a provider's CA (or pinned leaf) for this host, nil without a policy
+@property(nonatomic) BOOL policyPinned;
 @property(nonatomic) unsigned ioMode, verifyOptions, sessionCache, timeout;
 @property(nonatomic) BOOL certificateChain, enableAlpn, handshaking, established, verified, rejected;
 @property(nonatomic) NSMutableData *lookahead;
@@ -271,6 +275,112 @@ static NSArray *parse_certificates(const void *bytes, unsigned size, int format)
     return certificates.count ? certificates : nil;
 }
 
+// ---------- built-in certificates (nn::ssl::BuiltInManager) ----------
+// CertStore BDF entries are file records, not the SDK's pointer-bearing 24-byte BuiltInCertificateInfo. Offsets are relative to byte 8 of the file.
+// The store is the player's own firmware file, in either place: <DM_SYSTEM_DATA_DIR>/0100000000000800/files/ssl_TrustedCerts.bdf, or the system data archive's RomFS
+// file in <DM_SYSTEM_DIR>/sysdata/0100000000000800/ (hle_fs.c's layout; the iOS app sets DM_SYSTEM_DIR to Documents/system, main.m). Its outcome is logged the first time
+// each one happens (which place, how many certificates, or why there is none; never a path or a certificate): a game whose own TLS takes its roots from the store
+// (Super Mario Bros. Wonder's gRPC, main+0xafaf50) builds no secure channel without it, unless an online provider gives a stand-in CA (builtin_ca: Nextendo's, in Nextendo mode)
+static void store_note(const char *what, unsigned value) {   // what: a digit (which outcome, logged once), a space, the text
+    static _Atomic unsigned told; unsigned bit = 1u << (what[0] & 15);
+    if (atomic_fetch_or(&told, bit) & bit) return;
+    LOG("%sssl: certificate store: %s %u", strstr(what, "not found") || strstr(what, "rejected") ? "[RED] " : "", what + 2, value);
+}
+static NSData *store_file(const char **where) {
+    const char *data = getenv("DM_SYSTEM_DATA_DIR"), *system = getenv("DM_SYSTEM_DIR");
+    NSString *paths[2] = {
+        data && data[0] ? [[NSString stringWithUTF8String:data] stringByAppendingPathComponent:@"0100000000000800/files/ssl_TrustedCerts.bdf"] : nil,
+        system && system[0] ? [[NSString stringWithUTF8String:system] stringByAppendingPathComponent:@"sysdata/0100000000000800/ssl_TrustedCerts.bdf"] : nil };
+    const char *names[2] = {"DM_SYSTEM_DATA_DIR", "DM_SYSTEM_DIR sysdata"};
+    for (int i = 0; i < 2; i++) {
+        if (!paths[i]) continue;
+        NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:paths[i] error:nil];
+        if (!attributes) continue;
+        *where = names[i];
+        return [attributes fileSize] > 4 * 1024 * 1024 ? [NSData data] : ([NSData dataWithContentsOfFile:paths[i]] ?: [NSData data]);
+    }
+    return nil;
+}
+static BOOL der_sequence(const uint8_t *p, NSUInteger size) {   // tag 0x30, then a short or a long (1 to 3 bytes) definite length that spans exactly the rest
+    if (size < 2 || p[0] != 0x30) return NO;
+    if (p[1] < 0x80) return 2u + p[1] == size;
+    unsigned n = p[1] & 0x7f; if (!n || n > 3 || size < 2u + n) return NO;
+    NSUInteger length = 0; for (unsigned i = 0; i < n; i++) length = length << 8 | p[2 + i];
+    return 2u + n + length == size;
+}
+static NSData *fallback_ca(void) {
+    const dm_online_provider *p = dm_online_provider_get(); const uint8_t *der = NULL; size_t size = 0;
+    return p && p->builtin_ca && p->builtin_ca(&der, &size) && der && size && size <= 65536 && der_sequence(der, size) ? [NSData dataWithBytes:der length:size] : nil;
+}
+static NSArray<NSDictionary *> *builtin_certificates(void) {
+    const char *where = NULL; NSData *file = store_file(&where);
+    if (!file && fallback_ca()) return nil;   // select_builtin serves the stand-in and says so
+    if (!file) { store_note("1 not found (looked for ssl_TrustedCerts.bdf under DM_SYSTEM_DATA_DIR and DM_SYSTEM_DIR/sysdata); places set:", (getenv("DM_SYSTEM_DATA_DIR") ? 1u : 0u) + (getenv("DM_SYSTEM_DIR") ? 1u : 0u)); return nil; }
+    if (file.length < 8 || file.length > 4 * 1024 * 1024 || memcmp(file.bytes, "sslT", 4)) { store_note("2 rejected: not a CertStore file (size or magic); bytes", (unsigned)file.length); return nil; }
+    uint32_t count; memcpy(&count, (const char *)file.bytes + 4, 4);
+    if (!count || count > 4096 || 8u + 16u * count > file.length) { store_note("3 rejected: bad entry count", count); return nil; }
+    NSMutableArray *entries = [NSMutableArray new]; NSMutableSet *seen = [NSMutableSet new]; unsigned unreadable = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t row[4]; memcpy(row, (const char *)file.bytes + 8 + 16 * i, sizeof row);
+        uint64_t offset = 8ull + row[3];
+        if (!row[0] || row[0] == UINT32_MAX || [seen containsObject:@(row[0])] || row[1] > 3 || !row[2] || offset < 8u + 16u * count || offset > file.length || row[2] > file.length - offset) {
+            store_note("4 rejected: malformed entry at index", i); return nil;
+        }
+        NSData *der = [file subdataWithRange:NSMakeRange((NSUInteger)offset, row[2])];
+        // Each entry must be one DER SEQUENCE whose encoded length is the entry's size, or the store is rejected. The game parses the certificate itself: one in that
+        // shape that Apple's Security framework does not read is still the firmware's bytes, served to the game, and only left out as an anchor here
+        if (!der_sequence(der.bytes, der.length)) { store_note("8 rejected: an entry is not one DER SEQUENCE, at index", i); return nil; }
+        BOOL readable = parse_certificates(der.bytes, (unsigned)der.length, 2) != nil; unreadable += !readable;
+        [seen addObject:@(row[0])]; [entries addObject:@{@"id":@(row[0]), @"status":@(row[1]), @"data":der, @"readable":@(readable)}];
+    }
+    if (unreadable) store_note("5 entries Apple's Security framework does not read (still served to the game, not used as anchors):", unreadable);
+    store_note(strcmp(where, "DM_SYSTEM_DIR sysdata") ? "6 loaded from DM_SYSTEM_DATA_DIR, certificates:" : "7 loaded from DM_SYSTEM_DIR/sysdata, certificates:", count);
+    return entries;
+}
+static NSArray<NSDictionary *> *select_builtin(const uint32_t *ids, unsigned count, bool *all, unsigned *size) {
+    *size = 0; *all = false; if (!ids || !count || count > 4096 || !enabled()) return nil;
+    NSArray *store = builtin_certificates();
+    for (unsigned i = 0; i < count; i++) if (ids[i] == UINT32_MAX) *all = true;
+    // No firmware store: the provider's CA stands in, under each ID asked for (an All query gets it once, as ID 1). Only when no store file exists at all:
+    // a file that is there but rejected still fails, so a broken store is never hidden
+    const char *unused = NULL;
+    NSData *ca = !store && !store_file(&unused) ? fallback_ca() : nil;
+    if (ca) {
+        store_note("9 none on the device: the provider's CA stands in for the built-in certificates, IDs asked for:", count);
+        NSMutableArray *standIn = [NSMutableArray new];
+        if (*all) [standIn addObject:@{@"id":@1u, @"status":@1u, @"data":ca, @"readable":@YES}];
+        else for (unsigned i = 0; i < count; i++) [standIn addObject:@{@"id":@(ids[i]), @"status":@1u, @"data":ca, @"readable":@YES}];
+        store = standIn;
+    }
+    if (!store) return nil;
+    NSMutableArray *selected = [NSMutableArray new];
+    if (*all) [selected addObjectsFromArray:store];
+    else for (unsigned i = 0; i < count; i++) {
+        NSDictionary *found = nil; for (NSDictionary *entry in store) if ([entry[@"id"] unsignedIntValue] == ids[i]) { found = entry; break; }
+        if (!found) return nil; [selected addObject:found];
+    }
+    uint64_t needed = 24 * (selected.count + (*all ? 1 : 0));
+    for (NSDictionary *entry in selected) needed += ([entry[@"data"] length] + 3u) & ~(uint64_t)3;
+    if (needed > UINT32_MAX) return nil; *size = (unsigned)needed; return selected;
+}
+uint32_t dm_ssl_builtin_size(unsigned *out, const uint32_t *ids, unsigned count) { @autoreleasepool {
+    if (!out || !ids) return DM_SSL_BAD_POINTER; *out = 0; bool all;
+    return select_builtin(ids, count, &all, out) ? 0 : DM_SSL_FAIL;
+} }
+uint32_t dm_ssl_builtin_certificates(void **out, uint8_t *buffer, unsigned capacity, const uint32_t *ids, unsigned count) { @autoreleasepool {
+    if (!out || !buffer || !ids) return DM_SSL_BAD_POINTER; *out = NULL; bool all; unsigned size;
+    NSArray *entries = select_builtin(ids, count, &all, &size); if (!entries || capacity < size) return DM_SSL_FAIL;
+    dm_guest_write_prepare(buffer, size);
+    memset(buffer, 0, size); size_t position = 24 * (entries.count + (all ? 1 : 0));
+    for (NSUInteger i = 0; i < entries.count; i++) {
+        NSDictionary *entry = entries[i]; NSData *der = entry[@"data"];
+        struct { uint32_t id, status; uint64_t size; const uint8_t *data; } info = {[entry[@"id"] unsignedIntValue], [entry[@"status"] unsignedIntValue], der.length, buffer + position};
+        memcpy(buffer + 24 * i, &info, sizeof info); memcpy(buffer + position, der.bytes, der.length); position += (der.length + 3u) & ~(size_t)3;
+    }
+    if (all) { uint32_t sentinel[2] = {UINT32_MAX, UINT32_MAX}; memcpy(buffer + 24 * entries.count, sentinel, sizeof sentinel); }
+    *out = buffer; return 0;
+} }
+
 uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, unsigned size, int format) { @autoreleasepool {
     if (!object || !id || !bytes) return DM_SSL_BAD_POINTER;
     *id = 0;
@@ -429,11 +539,29 @@ uint32_t dm_ssl_set_hostname(void *object, const char *name, unsigned size) { @a
     }
     NSString *host = [[NSString alloc] initWithBytes:name length:size encoding:NSASCIIStringEncoding];
     if (!host) return DM_SSL_FAIL;
+    const dm_online_provider *op = dm_online_provider_get();
+    if (op && op->tls_admit && !op->tls_admit(host.UTF8String)) return DM_SSL_FAIL;   // a provider's routing admits only the hosts it routes
     DmTlsConnection *c = get_connection(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
     if (c.handshaking) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
-    c.hostname = host;
+    // A provider's policy for this host (online_provider.h): the name its server's certificate carries and the CA that alone vouches for it, or an enrolled leaf (a pin)
+    NSString *peer = host; NSData *anchor = nil; BOOL pinned = NO;
+    if (op && (op->tls_peer || op->tls_pin)) {
+        char mapped[256] = {0}; const uint8_t *der = NULL; size_t length = 0;
+        pinned = op->tls_pin && op->tls_pin(host.UTF8String, mapped, sizeof mapped, &der, &length);
+        if (pinned || (op->tls_peer && op->tls_peer(host.UTF8String, mapped, sizeof mapped, &der, &length))) {
+            if (!memchr(mapped, 0, sizeof mapped) || !mapped[0] || (!der && length) || length > 4 * 1024 * 1024) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
+            if (pinned && (!length || !op->verify_pin)) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
+            peer = [NSString stringWithUTF8String:mapped];
+            if (!peer) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
+            if (length) {
+                anchor = [NSData dataWithBytes:der length:length];
+                if (!parse_certificates(anchor.bytes, (unsigned)anchor.length, 2)) { pthread_mutex_unlock(&c->lock); return error(c, DM_SSL_FAIL); }
+            }
+        }
+    }
+    c.hostname = host; c.peerName = peer; c.policyAnchor = anchor; c.policyPinned = pinned;
     pthread_mutex_unlock(&c->lock);
     return 0;
 } }
@@ -530,6 +658,7 @@ static uint32_t prepare(DmTlsConnection *c) {
     if (c.rejected) return error(c, DM_SSL_FAIL);
     if (atomic_load(&c->descriptor) < 0) return error(c, DM_SSL_NO_SOCKET);
     if (!c.hostname.length) return error(c, DM_SSL_FAIL);
+    if (!c.peerName.length) c.peerName = c.hostname;
     if (c->tls) return 0;
     SSLContextRef tls = SSLCreateContext(kCFAllocatorDefault, kSSLClientSide, kSSLStreamType);
     if (!tls) return error(c, DM_SSL_FAIL);
@@ -545,11 +674,11 @@ static uint32_t prepare(DmTlsConnection *c) {
     if (!s && min == kTLSProtocol1) s = SSLSetSessionOption(tls, kSSLSessionOptionSendOneByteRecord, false);   // keep SSLWrite 1:1 with one pending record
     if (!s) s = SSLSetIOFuncs(tls, transport_read, transport_write);
     if (!s) s = SSLSetConnection(tls, (__bridge SSLConnectionRef)c);
-    const char *host = c.hostname.UTF8String;
+    const char *host = c.peerName.UTF8String;   // a provider's mapping of the guest's hostname, else the hostname
     if (!s && !is_ip_literal(host)) s = SSLSetPeerDomainName(tls, host, strlen(host));   // RFC 6066: no IP literals in SNI; SecPolicy still checks IP SANs
     if (!s) s = SSLSetSessionOption(tls, kSSLSessionOptionBreakOnServerAuth, true);
     if (!s) s = SSLSetSessionOption(tls, kSSLSessionOptionEnableSessionTickets, c.sessionCache == 2);
-    NSString *peerID = [NSString stringWithFormat:@"nxnative:%llu:%@:%llu", c.context.identifier, c.hostname, c.sessionCache ? 0ull : c.identifier];
+    NSString *peerID = [NSString stringWithFormat:@"nxnative:%llu:%@:%llu", c.context.identifier, c.peerName, c.sessionCache ? 0ull : c.identifier];
     if (!s) s = SSLSetPeerID(tls, peerID.UTF8String, strlen(peerID.UTF8String));
     if (!s && c.enableAlpn && c.alpn.count) s = SSLSetALPNProtocols(tls, (__bridge CFArrayRef)c.alpn);
     if (s) { CFRelease(tls); return status_result(c, s); }
@@ -558,10 +687,49 @@ static uint32_t prepare(DmTlsConnection *c) {
     return error(c, 0);
 }
 
+static BOOL verify_policy(DmTlsConnection *c, SecTrustRef trust, const dm_online_provider *strict) {   // a provider's pin or CA (online_provider.h); consumes nothing
+    if (c.policyPinned) {
+        SecCertificateRef leaf = SecTrustGetCertificateCount(trust) > 0 ? SecTrustGetCertificateAtIndex(trust, 0) : NULL;
+        NSData *der = leaf ? CFBridgingRelease(SecCertificateCopyData(leaf)) : nil;
+        return der.length && strict->verify_pin(c.peerName.UTF8String, c.policyAnchor.bytes, c.policyAnchor.length, der.bytes, der.length);
+    }
+    // The route's private CA is the sole authority for this host. BasicX509 keeps Apple's chain, time and trust checks; the strict verifier adds server purpose,
+    // SAN-only hostname, constraints and strength checks. A root the server sends is never adopted, and the system's trust is not changed
+    NSArray *scoped = parse_certificates(c.policyAnchor.bytes, (unsigned)c.policyAnchor.length, 2);
+    SecPolicyRef basic = SecPolicyCreateBasicX509();
+    OSStatus result = basic ? SecTrustSetPolicies(trust, basic) : errSecParam;
+    if (basic) CFRelease(basic);
+    if (!result) result = SecTrustSetNetworkFetchAllowed(trust, false);
+    if (!result) result = scoped.count == 1 ? SecTrustSetAnchorCertificates(trust, (__bridge CFArrayRef)scoped) : errSecParam;
+    if (!result) result = SecTrustSetAnchorCertificatesOnly(trust, true);
+    CFErrorRef failure = NULL;
+    dm_thread_native_wait(1);
+    BOOL valid = !result && SecTrustEvaluateWithError(trust, &failure);
+    if (valid) {
+        CFIndex count = SecTrustGetCertificateCount(trust);
+        NSMutableArray<NSData *> *data = [NSMutableArray new];
+        const uint8_t *chain[16]; size_t sizes[16];
+        if (count < 1 || count > 16) valid = NO;
+        for (CFIndex i = 0; valid && i < count; i++) {
+            SecCertificateRef certificate = SecTrustGetCertificateAtIndex(trust, i);
+            NSData *der = certificate ? CFBridgingRelease(SecCertificateCopyData(certificate)) : nil;
+            if (!der.length || der.length > 65536) { valid = NO; break; }
+            [data addObject:der]; chain[i] = der.bytes; sizes[i] = der.length;
+        }
+        if (valid) valid = strict->verify_chain(c.peerName.UTF8String, c.policyAnchor.bytes, c.policyAnchor.length, chain, sizes, (size_t)count);
+    }
+    dm_thread_native_wait(0);
+    if (failure) CFRelease(failure);
+    return valid;
+}
+
 static BOOL verify_peer(DmTlsConnection *c) {
     SecTrustRef trust = NULL;
     if (SSLCopyPeerTrust(c->tls, &trust) || !trust) return NO;
-    SecPolicyRef policy = SecPolicyCreateSSL(true, (__bridge CFStringRef)c.hostname);
+    const dm_online_provider *strict = dm_online_provider_get();
+    if (c.policyPinned && !(strict && strict->verify_pin)) { CFRelease(trust); return NO; }
+    if (c.policyAnchor && strict && (c.policyPinned || strict->verify_chain)) { BOOL valid = verify_policy(c, trust, strict); CFRelease(trust); return valid; }
+    SecPolicyRef policy = SecPolicyCreateSSL(true, (__bridge CFStringRef)c.peerName);
     OSStatus status = policy ? SecTrustSetPolicies(trust, policy) : errSecParam;
     if (policy) CFRelease(policy);
     if (!status) status = SecTrustSetNetworkFetchAllowed(trust, false);   // Nonblocking TLS must not start hidden AIA/OCSP network work.
@@ -570,6 +738,15 @@ static BOOL verify_peer(DmTlsConnection *c) {
     dm_host_mutex_lock(&c.context->lock);
     for (NSArray *list in c.context.anchors.allValues) [anchors addObjectsFromArray:list];
     pthread_mutex_unlock(&c.context->lock);
+    // Horizon's default CertStore is context-local too: its trusted (status 1) entries; removed, untrusted and revoked ones stay retrievable, never anchors
+    for (NSDictionary *entry in builtin_certificates()) if ([entry[@"status"] unsignedIntValue] == 1 && [entry[@"readable"] boolValue]) {
+        NSData *der = entry[@"data"]; [anchors addObjectsFromArray:parse_certificates(der.bytes, (unsigned)der.length, 2) ?: @[]];
+    }
+    if (c.policyAnchor) {   // a provider's CA without the strict verifier (no OpenSSL in this build): an anchor beside the others
+        NSArray *scoped = parse_certificates(c.policyAnchor.bytes, (unsigned)c.policyAnchor.length, 2);
+        if (!scoped) { CFRelease(trust); return NO; }
+        [anchors addObjectsFromArray:scoped];
+    }
     if (!status && anchors.count) {
         status = SecTrustSetAnchorCertificates(trust, (__bridge CFArrayRef)anchors);
         if (!status) status = SecTrustSetAnchorCertificatesOnly(trust, false);

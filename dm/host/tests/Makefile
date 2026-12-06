@@ -350,6 +350,19 @@ ssl: $(B)/t_ssl
 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
 $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
+# Nextendo (online_provider.h): NSD's retail service-name expansion, and the strict X.509 checks of the service's private CA (OpenSSL: make nextendo-x509)
+run: $(B)/t_nsd
+$(B)/t_nsd: t_nsd.c ../hle_nsd_backend.c ../nsd.h ../net_socket.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wextra -Werror $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -o $@ t_nsd.c ../hle_nsd_backend.c
+DM_OPENSSL_ROOT ?= $(shell python3 ../../tools/apple_crypto.py macos)
+PRIVATE_PKI_FLAGS = -DDM_OPENSSL_X509 "-I$(DM_OPENSSL_ROOT)/include"
+PRIVATE_PKI_LIB = "$(DM_OPENSSL_ROOT)/lib/libcrypto.a"
+OPENSSL_TOOL ?= $(shell command -v openssl)
+$(B)/t_nextendo_x509: t_nextendo_x509.c ../hle_nextendo_x509.c ../nextendo_x509.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wextra -Werror $(PRIVATE_PKI_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ t_nextendo_x509.c ../hle_nextendo_x509.c $(PRIVATE_PKI_LIB)
+.PHONY: nextendo-x509
+nextendo-x509: $(B)/t_nextendo_x509
+	$(PYTHON) test_nextendo_x509.py $(B)/t_nextendo_x509 "$(OPENSSL_TOOL)"
 run: $(B)/t_ldn
 $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c

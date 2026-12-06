@@ -9,7 +9,10 @@
 
 enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
 typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
-dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
+dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online" (or "nextendo": online with Nextendo's routing), else off (read once)
+// DM_NETWORK=nextendo: online mode whose online services go through Nextendo's service profile (DM_NEXTENDO_ROUTES), the online provider hle_nextendo_routes.c
+// registers (online_provider.h). DM_NETWORK=online with a profile set is the same
+int dm_net_nextendo_enabled(void);
 int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
 static inline int dm_net_lan_isolated(void) { return dm_net_mode() == DM_NET_LAN; }
 static inline int dm_net_online_enabled(void) { return dm_net_mode() == DM_NET_ONLINE; }
