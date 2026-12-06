@@ -25,6 +25,19 @@
 #include <fts.h>
 #include "save_sync.h"
 
+// The data importer is absent in source-only FS fixtures; production links it.
+extern const char *dm_bcat_overlay(void) __attribute__((weak_import));
+extern const char *dm_bcat_delivery(void) __attribute__((weak_import));
+extern int dm_bcat_copy_delivery(char *, size_t) __attribute__((weak_import));
+static _Atomic int bcat_mounted;
+static int mount_visible(const char *name) { return strcmp(name, "bcat") || atomic_load(&bcat_mounted); }
+static void rom_overlays(char *out, size_t size) {
+    const char *custom = getenv("DM_ROMFS_OVERLAY"), *calendar = dm_bcat_overlay ? dm_bcat_overlay() : NULL;
+    out[0] = 0;
+    if (custom && *custom) strlcpy(out, custom, size);
+    if (calendar && *calendar) { if (out[0]) strlcat(out, ":", size); strlcat(out, calendar, size); }
+}
+
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
 #define RES_MOUNT_NAME_EXISTS 0x7802u  // fs module 2, description 60: ResultMountNameAlreadyExists
@@ -215,7 +228,7 @@ static int img_path(const char *p, int *mi, int64_t *k) {
     PATH_LOCK(); char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
     size_t ln = c - p;
     for (int i = 0; i < g_nmnt; i++) {
-        if (!mnt_is(&g_mnt[i], p, ln)) continue;
+        if (!mount_visible(g_mnt[i].name) || !mnt_is(&g_mnt[i], p, ln)) continue;
         if (!g_mnt[i].img) return 0;
         char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed); *mi = i;
         if (!rest) { *k = -1; return 1; }
@@ -514,7 +527,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
     if (!c) { errno = ENOENT; return 0; }
     size_t ln = c - p;
     for (int i = 0; i < g_nmnt; i++) {
-        if (!mnt_is(&g_mnt[i], p, ln)) continue;
+        if (!mount_visible(g_mnt[i].name) || !mnt_is(&g_mnt[i], p, ln)) continue;
         if (ro) *ro = g_mnt[i].ro;
         char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed);
         if (!rest) return 0;
@@ -636,7 +649,32 @@ static void log_ro_write(const char *path) {
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
     (void)cache; (void)sz; char b[1024];
-    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, getenv("DM_ROMFS_OVERLAY"), -1);
+    char overlays[sizeof g_mnt[0].overlay]; rom_overlays(overlays, sizeof overlays);   // DM_ROMFS_OVERLAY, then the BCAT calendar's (hle_bcat.c)
+    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, overlays[0] ? overlays : NULL, -1);
+}
+// BCAT's SDK mount is read-only. Missing/unvalidated delivery data remains a
+// real failure; mounting an empty successful stand-in hides synchronization bugs.
+HLE_FORCE("_ZN2nn4bcat25MountDeliveryCacheStorageEv", "mount a validated immutable delivery snapshot as bcat:", Result, h_bcat_Mount, void) { dm_thread_service_request();
+    char selected[1024];
+    const char *root = dm_bcat_copy_delivery && dm_bcat_copy_delivery(selected, sizeof selected) ? selected :
+                       dm_bcat_delivery ? dm_bcat_delivery() : NULL;
+    struct stat st;
+    if (!root || stat(root, &st) || !S_ISDIR(st.st_mode)) return RES_PATH_NOT_FOUND;
+    Result r = mount("bcat", root, 1);
+    if (r == RES_OK) {
+        PATH_LOCK();
+        // A fresh mount may select the new snapshot. Existing file descriptors
+        // continue to reference their original immutable files after unmount.
+        for (int i=0;i<g_nmnt;i++) if (mnt_named(&g_mnt[i],"bcat")) {
+            if (!atomic_load(&bcat_mounted)) strlcpy(g_mnt[i].dir,root,sizeof g_mnt[i].dir);
+            break;
+        }
+        atomic_store(&bcat_mounted, 1);
+    }
+    return r;
+}
+HLE_FORCE("_ZN2nn4bcat27UnmountDeliveryCacheStorageEv", "hide the delivery mount; immutable files and open handles remain valid", void, h_bcat_Unmount, void) {
+    PATH_LOCK(); atomic_store(&bcat_mounted, 0);
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
 // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -736,7 +774,7 @@ HLE_FORCE("_ZN2nn2fs15MountSystemDataEPKcNS_3ncm12SystemDataIdEPvm", "fsp-srv; s
 }
 static int host_mounted(const char *name) {
     PATH_LOCK();
-    for (int i = 0; name && i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) return 1;
+    for (int i = 0; name && i < g_nmnt; i++) if (mount_visible(g_mnt[i].name) && mnt_named(&g_mnt[i], name)) return 1;
     return 0;
 }
 // ---------- Mounts in the SDK's own table ----------
@@ -810,7 +848,7 @@ HLE_FORCE("_ZN2nn2fs9IsMountedEPKc", "fsp-srv; looks up the host mount table, th
 HLE_FORCE("_ZN2nn2fs13IsPathMountedEPKc", "fsp-srv; looks up the host mount table, then the SDK's own (a RAM disk)", int, h_fs_IsPathMounted, const char *path) {   // bool in w0: 1 / 0
     const char *c = path ? strchr(path, ':') : NULL;
     {   PATH_LOCK();
-        for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, (size_t)(c - path))) return 1;
+        for (int i = 0; c && i < g_nmnt; i++) if (mount_visible(g_mnt[i].name) && mnt_is(&g_mnt[i], path, (size_t)(c - path))) return 1;
     }
     char name[0x30];   // the SDK is asked with no host lock held
     if (path_mount_name(path, name, sizeof name) && sdk_mounted(name)) return 1;

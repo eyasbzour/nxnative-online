@@ -12,6 +12,7 @@ static int fake_setxattr(const char *p, const char *name, const void *v, size_t 
 }
 #define setxattr fake_setxattr
 #include HLE_FS_SOURCE
+#include "bcat_absent.h"   // hle_fs.c weak-imports the BCAT calendar provider (nextendo_bcat.h), which this fixture does not link
 #undef setxattr
 struct dm_flags g_flag; uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 0; }
