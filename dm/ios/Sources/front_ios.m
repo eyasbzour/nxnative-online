@@ -4,25 +4,27 @@
 // The host runs on the big-stack thread started by main.m; front_run runs the guest directly on the calling thread.
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <unistd.h>
 #include "front.h"
+#include "session_events.h"
 #import "front_hdr_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
-#include "home_quit.h"
-#import <GameController/GameController.h>
+#include "account_users.h"
+#include "dm_lan_peers.h"
 #import "CloudSaves.h"
-#import "quit_prompt.h"
 
 void dm_gamepad_active(void);
-void dm_gamepad_pads_read(void);
-static void quit_close(void);
 void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
@@ -99,7 +101,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
-@property (nonatomic) BOOL fill;   // DM_PICTURE_FIT=fill: in landscape the picture covers the screen, its edges cropped (DmLayout.h dm_layout_picture)
+@property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
+@property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
@@ -110,6 +113,12 @@ static void tv_attach(void);
 - (void)showFPS:(BOOL)on;
 @end
 static DmRootVC *g_root;
+static CGFloat picture_number(const char *value, CGFloat fallback) {
+    if (!value || !*value) return fallback;
+    char *end;
+    double n = strtod(value, &end);
+    return end != value && !*end && isfinite(n) ? n : fallback;
+}
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
@@ -161,13 +170,24 @@ static void launcher_done(void) { [g_root startGame]; }
 // The game view, the pad and the frame-rate counter are made once the launcher has set the switches they read (DM_SHOW_FPS, DM_METAL_HUD); the host's loading began at app launch (main.m)
 - (void)startGame {
     if (self.game) return;
+    const char *net = getenv("DM_NETWORK");
+    if (net && !strcmp(net, "lan")) {
+        dm_lan_apply_saved_peers();
+        dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
+    }
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
-    front_hud_env();   // before the process's first Metal device, which reads MTL_HUD_ENABLED (an env file's DM_METAL_HUD sets it in main.m already; GitHub issue #840)
-    // Metal reads MTL_HUD_ENABLED once, at that device: set whatever the launcher chose, so the in-game menu's Performance HUD can show it later. The game layer's
-    // developerHUDProperties (mode default or disabled: viewDidLoad, dm_setting_live) decide whether it is on screen. An env file's MTL_HUD_ENABLED=0 stays
-    setenv("MTL_HUD_ENABLED", "1", 0); setenv("MTL_HUD_HIDE_METALFX_METRICS", "1", 0);
-    const char *dev = front_ios_device_check();   // that first device: a GPU without BC textures is refused here, not at launch, so the launcher's HUD switch counts
-    if (dev) { [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
+    if (!getenv("DM_USER")) {   // saved account.user applies on DM_LAUNCHER=0 / multi-program launches too
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"account.user"];
+        unsigned mask = dm_account_users_reload();
+        int slot = saved ? dm_account_parse_user_env(saved.UTF8String) : -1;
+        if (slot > 0 && (mask & (1u << slot))) {
+            char num[4]; snprintf(num, sizeof num, "%d", slot + 1);
+            setenv("DM_USER", num, 0);
+        }
+    }
+    front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
+    const char *dev = front_ios_device_check();
+    if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
     {   // Picture shape "auto" (the launcher's Match screen): the app window's own shape when it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1; loader.c
         // takes 1.3 to 1.77), else 16:9. The window's, not the screen's: on an iPad under Stage Manager or Split View the app does not fill the screen. Resolved here, before the
         // host writes the state page (main.c dm_fps_state_apply)
@@ -179,17 +199,18 @@ static void launcher_done(void) { [g_root startGame]; }
         }
     }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
-    self.fill = dm_picture_fill(getenv("DM_PICTURE_FIT"));
-    if (self.fill) LOG("front end: picture Fill (DM_PICTURE_FIT=fill), the 16:9 picture covers the screen in landscape and its edges are cropped");
-    self.view.clipsToBounds = YES;   // with Fill the game view is larger than the screen
+    const char *custom = getenv("DM_VIEWPORT_CUSTOM");
+    self.customPicture = custom && atoi(custom) != 0;
+    self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
+    self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
+    self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
     self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     dm_prewarm_upload_schedule();
     [self.view addSubview:self.game];
     g_layer = (CAMetalLayer *)self.game.layer;
-    BOOL hud = getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"));   // Apple's HUD over the game: frame rate, frame and GPU time, memory; off is mode disabled, since MTL_HUD_ENABLED is always set
-    g_layer.developerHUDProperties = @{@"mode": hud ? @"default" : @"disabled"};
-    if (hud) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
+    if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) { g_layer.developerHUDProperties = @{@"mode": @"default"}; LOG("front end: Metal performance HUD on (DM_METAL_HUD)"); }   // Apple's HUD over the game: frame rate, frame and GPU time, memory
+    else if (front_ios_hud_enabled_from_saved_choice()) g_layer.developerHUDProperties = @{@"mode": @"disabled"};   // the launcher switched off a HUD enabled by the saved choice
     dm_haptics_apple_init();
     self.pad = dm_gamepad_view(self.view.bounds);
     self.pad.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -218,10 +239,12 @@ static void launcher_done(void) { [g_root startGame]; }
     BOOL duoPortrait = b.size.height > b.size.width && (self.hingeStatus != 0 || !CGRectIsNull(division));
     UIEdgeInsets gameInsets = dm_game_safe_insets(b, self.view.safeAreaInsets, duoPortrait);
     BOOL onTV = self.game.superview != self.view;   // the TV's view lays the picture out; the phone is all pad
-    DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout_picture(dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect), b, self.fill, g_picture_aspect);
+    DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
+    if (!onTV && self.customPicture)
+        layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
-    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : self.fill ? @"overlay, Fill" : @"overlay",
+    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
                       (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "", regionLog, NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
@@ -329,12 +352,20 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
-    if (!strcmp(env, "DM_METAL_HUD")) {   // the layer's HUD mode (startGame keeps MTL_HUD_ENABLED set for this)
-        if (value) { int on = atoi(value) != 0; g_layer.developerHUDProperties = @{@"mode": on ? @"default" : @"disabled"}; LOG("front end: Metal performance HUD %s (in-game menu)", on ? "on" : "off"); }
+    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
+        if (value) { g_root.customPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }
         return true;
     }
-    if (!strcmp(env, "DM_PICTURE_FIT")) {
-        if (value) { g_root.fill = dm_picture_fill(value); [g_root.view setNeedsLayout]; LOG("front end: picture %s (in-game menu)", g_root.fill ? "Fill" : "Fit"); }
+    if (!strcmp(env, "DM_VIEWPORT_SCALE")) {
+        if (value) { g_root.pictureScale = picture_number(value, 1); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_X")) {
+        if (value) { g_root.pictureX = picture_number(value, 0); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_Y")) {
+        if (value) { g_root.pictureY = picture_number(value, 0); [g_root.view setNeedsLayout]; }
         return true;
     }
     if (!strcmp(env, "DM_OPMODE")) {
@@ -347,8 +378,6 @@ bool dm_setting_live(const char *env, const char *value) {
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
-    if (!strcmp(env, "DM_CONTROLS_SCALE")) { if (value) dm_gamepad_scale(value); return true; }
-    if (!strcmp(env, "DM_CONTROLS_OPACITY")) { if (value) dm_gamepad_opacity(value); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     return false;
 }
@@ -611,6 +640,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
         if (!vc) { dispatch_semaphore_signal(done); return; }
+        dm_gamepad_reset();
         [vc presentViewController:ac animated:YES completion:nil];
     });
     // The guest clock keeps running meanwhile, as on the Switch (hle_swkbd.c): a freeze here as well stopped Octopath Traveler 0's frame loop for as long as the box was up and made its sound stutter
@@ -619,6 +649,175 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
     return 1;
+}
+
+// Error applet dialog (front.h): a UIAlertController on the main thread while the guest thread waits until dismissed. OK only: an iOS app does not terminate itself, and the
+// player can leave a game repeating an error from the app switcher. Resets gamepad/touch inputs like front_user_select and guards vc.isBeingDismissed so a refused presentation never deadlocks.
+int front_message(const char *title, const char *text) {
+    if (!g_layer) return -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    // stringWithUTF8String: both texts are UTF-8 (hle_err.c validates guest text) and taken as literal data; nil only on invalid UTF-8, shown empty.
+    NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
+    __block int shown = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
+            for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
+        dm_gamepad_reset();
+        shown = 1;
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return shown ? 1 : -1;
+}
+
+// Screenshots: the in-game menu's Take Screenshot, or a controller's Capture / Share button, captures the next presented frame asynchronously at the game's cropped presented
+// resolution (before screen scaling and without touch/menu overlays; SDR games skip the inverse tone map and PQ HDR games decode to SDR through present_route into BGRA8Unorm).
+// Saves directly to the Photos library (add-only permission requested on first use), falling back to DM_ALBUM_DIR (Documents/album/, visible in Files) if Photos is unavailable or denied.
+static UIView *g_shot_toast;
+static uint64_t g_shot_seq;
+static NSString *shot_fallback_dir(void) {
+    const char *env = getenv("DM_ALBUM_DIR");
+    if (env && *env) return @(env);
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return docs.length ? [docs stringByAppendingPathComponent:@"album"] : nil;
+}
+static void shot_flash(void) {
+    UIView *host = g_root.view; if (!host) return;
+    UIView *f = [[UIView alloc] initWithFrame:host.bounds];
+    f.backgroundColor = UIColor.whiteColor; f.alpha = 0.55f; f.userInteractionEnabled = NO;
+    f.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [host addSubview:f];
+    [UIView animateWithDuration:0.35 animations:^{ f.alpha = 0.0f; } completion:^(BOOL done) { (void)done; [f removeFromSuperview]; }];
+}
+static void shot_toast(NSString *text, int flash) {
+    UIView *host = g_root.view; if (!host) return;
+    if (flash) shot_flash();
+    [g_shot_toast removeFromSuperview];
+    UILabel *label = [UILabel new]; label.text = text; label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; label.textColor = UIColor.whiteColor;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"camera.fill"]]; icon.tintColor = UIColor.whiteColor;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[icon, label]]; row.spacing = 8; row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *pill = [UIView new]; pill.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; pill.layer.cornerRadius = 20;
+    pill.userInteractionEnabled = NO; pill.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:row]; [host addSubview:pill];
+    UILayoutGuide *safe = host.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16], [row.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+        [row.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor], [pill.heightAnchor constraintEqualToConstant:40],
+        [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
+    g_shot_toast = pill; pill.alpha = 0.0f;
+    [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (g_shot_toast != pill) return;
+        [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0.0f; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
+    });
+}
+static void shot_toast_main(NSString *text, int flash) {
+    if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
+}
+static NSString *shot_save_fallback(NSString *tmp) {
+    NSFileManager *fm = [NSFileManager new];
+    NSString *dir = shot_fallback_dir();
+    if (!dir.length || ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        unlink(tmp.fileSystemRepresentation);
+        return nil;
+    }
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *stamp = [df stringFromDate:NSDate.date];
+    const char *src = tmp.fileSystemRepresentation;
+    for (int n = 1; n <= 999; n++) {
+        NSString *name = n == 1 ? [NSString stringWithFormat:@"%@.png", stamp] : [NSString stringWithFormat:@"%@-%d.png", stamp, n];
+        NSString *dst = [dir stringByAppendingPathComponent:name];
+        if (link(src, dst.fileSystemRepresentation) == 0) { unlink(src); return dst; }
+        if (errno == EEXIST) continue;
+        if (errno == EXDEV) {
+            if ([fm copyItemAtPath:tmp toPath:dst error:nil]) { unlink(src); return dst; }
+            if ([fm fileExistsAtPath:dst]) continue;
+        }
+        break;
+    }
+    unlink(src);
+    return nil;
+}
+static void shot_finish_fallback(NSString *tmp, const char *why, int is_error) {
+    NSString *saved = shot_save_fallback(tmp);
+    if (saved) LOG("%sfront end: screenshot saved to Files (%s): %s", is_error ? "[RED] " : "", why, saved.fileSystemRepresentation);
+    else LOG("[RED] front end: screenshot not saved (%s; fallback write failed)", why);
+    shot_toast_main(saved ? @"Screenshot saved to Files" : @"Screenshot not saved", 0);
+}
+static void shot_import_photos(CGImageRef img) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingFormat:@"dm-screenshot-%@.png", NSUUID.UUID.UUIDString];
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
+    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+    if (dst) CGImageDestinationAddImage(dst, img, NULL);
+    BOOL wrote = dst && CGImageDestinationFinalize(dst);
+    if (dst) CFRelease(dst); if (url) CFRelease(url);
+    if (!wrote) {
+        unlink(tmp.fileSystemRepresentation);
+        LOG("[RED] front end: screenshot PNG encode failed (%zux%zu)", w, h);
+        shot_toast_main(@"Screenshot not saved", 0);
+        return;
+    }
+    // Guard against TCC SIGABRT in custom front ends or harnesses that omit NSPhotoLibraryAddUsageDescription
+    id usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
+    if (![usage isKindOfClass:NSString.class] || ![usage length]) {
+        shot_finish_fallback(tmp, "NSPhotoLibraryAddUsageDescription missing from Info.plist", 0);
+        return;
+    }
+    void (^commit)(PHAuthorizationStatus) = ^(PHAuthorizationStatus st) {
+        if (st != PHAuthorizationStatusAuthorized && st != PHAuthorizationStatusLimited) {
+            shot_finish_fallback(tmp, "Photos add permission not granted", 0);
+            return;
+        }
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:[NSURL fileURLWithPath:tmp]];
+        } completionHandler:^(BOOL success, NSError *error) {
+            if (success) {
+                unlink(tmp.fileSystemRepresentation);
+                LOG("front end: screenshot saved to Photos (%zux%zu)", w, h);
+                shot_toast_main(@"Screenshot saved to Photos", 0);
+            } else {
+                shot_finish_fallback(tmp, error.localizedDescription.UTF8String ?: "Photos import failed", 1);
+            }
+        }];
+    };
+    PHAuthorizationStatus st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
+    if (st == PHAuthorizationStatusNotDetermined) [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:commit];
+    else commit(st);
+}
+static void shot_capture_cb(void *cgimage, void *ctx) {
+    uint64_t seq = (uint64_t)(uintptr_t)ctx;
+    if (!cgimage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
+        });
+        return;
+    }
+    CGImageRef img = CGImageRetain((CGImageRef)cgimage);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        shot_import_photos(img);
+        CGImageRelease(img);
+    });
+}
+void front_screenshot_take(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
+    if (!g_root || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    uint64_t seq = ++g_shot_seq;
+    shot_toast(@"Saving screenshot…", 1);
+    uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
+    // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
+    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dm_gfx_capture_cancel(cap);
+    });
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
@@ -725,7 +924,7 @@ static void save_sync_background(void) {
 void front_ios_focus_event(int ev) {
     if (!g_layer) return;
     switch (ev) {
-        case 0: quit_close(); dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
+        case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
         case 1:
             UIApplication.sharedApplication.idleTimerDisabled = NO;
             dm_focus_set(3);
@@ -744,201 +943,4 @@ void front_ios_focus_event(int ev) {
             dm_prewarm_upload_schedule();
             break;
     }
-}
-
-// ---- Quit to the launcher (LNPANDY/NX2Apple#421) ----
-// Two ways open the quit prompt (quit_prompt.h) over the game: Quit at the end of the in-game menu (the gear at the top centre, GameMenu.swift, which stays while
-// a controller hides the other touch controls), and holding a controller's Home button for 2 seconds (home_quit.h, as on the Mac; the indicator at the top fills
-// while it is held). A tap on Quit or A quits, a tap on Cancel or outside the card, B or a new press of Home closes it. While it is open the game is told it lost
-// the focus, as the Switch's HOME menu does, and gets no touch or controller input.
-// Quitting ends the process: one game runs per process (dm_profile() and the host's early loading run once, the shell's ShellMain.m), so the engine cannot hand
-// the window back to a launcher and start another game. It goes the way of a SIGTERM (dm_host_shutdown: audio and graphics stopped, in-flight GPU work drained,
-// _exit(0)), after the cloud saves have gone out as they do when the app goes to the background. What the game saved is on disk already (hle_fs.c writes each
-// commit), progress it did not save is lost, as the prompt says. iOS has no way for an app to start itself again: the player opens it from the Home Screen.
-// DM_HOME_QUIT=0 turns the Home hold off. DM_HOME_QUIT_TEXT carries the texts in the player's language, one per line (home_quit.h's order), English otherwise.
-@interface DmQuitView : UIView
-@property (nonatomic) qp_layout layout;
-@property (nonatomic, strong) CALayer *prompt, *actions;
-@property (nonatomic) int down;          // what the touch went down on (QP_HIT_*); a tap counts when it is released on the same thing
-@property (nonatomic) double opened;     // a touch in the first moments after the prompt opened is not taken: a second tap meant for the menu or the game
-@end
-static home_quit g_hq; static int g_hq_on = -1, g_hq_busy;
-static char g_hq_text[HQ_TEXTS][256];
-static DmQuitView *g_hq_view; static CALayer *g_hq_hold; static CAShapeLayer *g_hq_ring; static NSTimer *g_hq_timer;
-static void quit_changed(hq_phase was, hq_phase now, GCController *holder);
-static void quit_touch(int hit);
-void front_ios_quit_poll(void);
-
-@implementation DmQuitView
-- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-    self.down = CACurrentMediaTime() - self.opened < 0.25 ? -1 : qp_hit(&_layout, [ts.anyObject locationInView:self]);
-    [self press:self.down == QP_HIT_QUIT ? 0 : self.down == QP_HIT_CANCEL ? 1 : -1];
-}
-- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
-    int hit = qp_hit(&_layout, [ts.anyObject locationInView:self]), down = self.down;
-    [self press:-1]; self.down = -1;
-    if (down >= 0 && hit == down && hit != QP_HIT_NONE) quit_touch(hit);
-}
-- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self press:-1]; self.down = -1; }
-- (void)press:(int)i {   // a pill held down dims a little, as a button does
-    NSArray<CALayer *> *pills = self.actions.sublayers;
-    [CATransaction begin]; [CATransaction setDisableActions:YES];
-    for (NSUInteger k = 0; k < pills.count; k++) pills[k].opacity = (int)k == i ? 0.7 : 1;
-    [CATransaction commit];
-}
-- (BOOL)isAccessibilityElement { return NO; }
-@end
-
-static NSString *quit_text(int i) { return @(g_hq_text[i]); }
-static void quit_start(void) {
-    if (g_hq_on >= 0) return;
-    g_hq_on = hq_enabled(getenv("DM_HOME_QUIT"));
-    char title[256]; snprintf(title, sizeof title, "Quit %s?", DM_GAME_NAME);
-    const char *def[HQ_TEXTS] = {"Keep holding to quit", title, "Unsaved progress will be lost. The app closes.", "Quit", "Cancel"};
-    const char *text = getenv("DM_HOME_QUIT_TEXT");   // the launcher's, in the player's language: one line per text, in home_quit.h's order
-    for (int i = 0; i < HQ_TEXTS; i++) hq_text_line(text, i, def[i], g_hq_text[i], sizeof g_hq_text[i]);
-    LOG("front end: hold the Home button to quit %s", g_hq_on ? "is on" : "is off (DM_HOME_QUIT=0)");
-}
-static void quit_buttons(int *home, int *a, int *b, GCController *__strong *holder) {
-    *home = *a = *b = 0;
-    for (GCController *c in GCController.controllers) {
-        GCExtendedGamepad *g = c.extendedGamepad; if (!g) continue;
-        if (g.buttonHome.isPressed) { *home = 1; if (!*holder) *holder = c; }
-        *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed;
-    }
-}
-static void quit_hide_hold(void) { [g_hq_timer invalidate]; g_hq_timer = nil; [g_hq_hold removeFromSuperlayer]; g_hq_hold = nil; g_hq_ring = nil; }
-static void quit_hide_prompt(void) {
-    DmQuitView *v = g_hq_view; g_hq_view = nil; if (!v) return;
-    [UIView animateWithDuration:0.18 animations:^{ v.alpha = 0; } completion:^(BOOL done) { (void)done; [v removeFromSuperview]; }];
-    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, nil);
-}
-static UIImage *quit_glyph(NSString *symbol, NSString *fallback) {
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:48 weight:UIImageSymbolWeightMedium];
-    return [UIImage systemImageNamed:symbol ?: fallback withConfiguration:cfg] ?: [UIImage systemImageNamed:fallback withConfiguration:cfg];
-}
-static void quit_show_prompt(GCController *holder) {
-    UIView *root = g_root.view; if (!root) return;
-    GCController *pad = holder; if (!pad) for (GCController *c in GCController.controllers) if (c.extendedGamepad) { pad = c; break; }
-    GCExtendedGamepad *g = pad.extendedGamepad;   // with a controller the pills show its own A and B, with touch alone the words only
-    DmQuitView *v = [[DmQuitView alloc] initWithFrame:root.bounds];
-    v.multipleTouchEnabled = NO; v.down = -1; v.opened = CACurrentMediaTime();
-    v.layout = qp_layout_make(root.bounds.size, quit_text(HQ_TEXT_TITLE), quit_text(HQ_TEXT_NOTE), quit_text(HQ_TEXT_QUIT), quit_text(HQ_TEXT_CANCEL), g != nil);
-    UIImage *ga = g ? quit_glyph(g.buttonA.sfSymbolsName, @"a.circle") : nil, *gb = g ? quit_glyph(g.buttonB.sfSymbolsName, @"b.circle") : nil;
-    CALayer *actions = nil; qp_layout l = v.layout;
-    v.prompt = qp_prompt_layer(root.bounds, &l, quit_text(HQ_TEXT_TITLE), quit_text(HQ_TEXT_NOTE), quit_text(HQ_TEXT_QUIT), quit_text(HQ_TEXT_CANCEL),
-                               ga.CGImage, gb.CGImage, MAX(root.traitCollection.displayScale, 1), &actions);
-    v.actions = actions;
-    [v.layer addSublayer:v.prompt];
-    // VoiceOver reads the title and the note and offers the two actions
-    UIAccessibilityElement *(^element)(NSString *, CGRect, UIAccessibilityTraits) = ^(NSString *label, CGRect frame, UIAccessibilityTraits traits) {
-        UIAccessibilityElement *x = [[UIAccessibilityElement alloc] initWithAccessibilityContainer:v];
-        x.accessibilityLabel = label; x.accessibilityFrameInContainerSpace = frame; x.accessibilityTraits = traits; return x;
-    };
-    v.accessibilityElements = @[element([NSString stringWithFormat:@"%@ %@", quit_text(HQ_TEXT_TITLE), quit_text(HQ_TEXT_NOTE)], l.card, UIAccessibilityTraitHeader),
-                                element(quit_text(HQ_TEXT_QUIT), l.quit, UIAccessibilityTraitButton), element(quit_text(HQ_TEXT_CANCEL), l.cancel, UIAccessibilityTraitButton)];
-    v.alpha = 0; [root addSubview:v];
-    [UIView animateWithDuration:0.18 animations:^{ v.alpha = 1; }];
-    g_hq_view = v;
-    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, v.accessibilityElements.firstObject);
-}
-// The prompt's quit: the cloud saves go out (as when the app goes to the background), then the host ends as on a SIGTERM. Off the main queue: both wait
-static void quit_now(void) {
-    LOG("front end: quit from the quit prompt, the app closes (one game per process)");
-    g_hq_view.userInteractionEnabled = NO;
-    [CATransaction begin]; [CATransaction setAnimationDuration:0.2]; g_hq_view.actions.opacity = 0.4; [CATransaction commit];
-    UIApplication.sharedApplication.idleTimerDisabled = NO;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (!save_sync_flush(8000)) LOG("front end: the save did not reach the cloud before quitting, it goes at the next start");
-        dm_host_shutdown("the quit prompt");
-    });
-}
-static void quit_changed(hq_phase was, hq_phase now, GCController *holder) {
-    if (was == HQ_HOLDING) quit_hide_hold();
-    switch (now) {
-    case HQ_HOLDING:
-        g_hq_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { (void)t; front_ios_quit_poll(); }];
-        break;
-    case HQ_PROMPT:
-        dm_gamepad_reset();   // nothing the touch gamepad or a controller held stays pressed while the prompt is open
-        dm_focus_set(2);
-        quit_show_prompt(holder);
-        LOG("front end: quit prompt open (%s)", holder ? "Home held" : "the in-game menu");
-        break;
-    case HQ_SETTLE:
-        quit_hide_prompt(); dm_focus_set(1);
-        LOG("front end: quit prompt closed, the game goes on");
-        break;
-    case HQ_IDLE:
-        if (was == HQ_SETTLE) dm_gamepad_pads_read();   // the game reads the controllers again, as they are now
-        break;
-    case HQ_QUIT:
-        quit_now();
-        break;
-    }
-}
-void front_ios_quit_poll(void) {   // DmGamepad.m on a controller's change, and the hold's timer (main queue)
-    quit_start();
-    if (!g_hq_on || !g_root.game || g_hq_busy) return;
-    g_hq_busy = 1;
-    int home, a, b; GCController *holder = nil; quit_buttons(&home, &a, &b, &holder);
-    double now = CACurrentMediaTime();
-    hq_phase was = g_hq.phase, ph = hq_step(&g_hq, now, home, a, b);
-    if (ph != was) quit_changed(was, ph, holder);
-    double fill = hq_ring(&g_hq, now);
-    if (fill >= 0) {
-        if (!g_hq_hold) {
-            CAShapeLayer *ring = nil; UIView *root = g_root.view;
-            g_hq_hold = qp_hold_layer(root.bounds, quit_text(HQ_TEXT_HOLD), MAX(root.traitCollection.displayScale, 1), &ring); g_hq_ring = ring;
-            [root.layer addSublayer:g_hq_hold];
-        }
-        qp_hold_set(g_hq_ring, fill);
-    }
-    g_hq_busy = 0;
-}
-static void quit_open(void) {   // the in-game menu's Quit
-    quit_start();
-    if (!g_root.game) return;
-    int home, a, b; GCController *holder = nil; quit_buttons(&home, &a, &b, &holder);
-    hq_phase was = g_hq.phase;
-    if (hq_touch_open(&g_hq, home, a, b) != was) quit_changed(was, HQ_PROMPT, nil);
-}
-static void quit_touch(int hit) {   // DmQuitView: a tap on Quit, on Cancel or outside the card
-    hq_phase was = g_hq.phase, now = hit == QP_HIT_QUIT ? hq_touch_quit(&g_hq) : hq_touch_cancel(&g_hq);
-    if (now == was) return;
-    quit_changed(was, now, nil);
-    if (now == HQ_SETTLE) front_ios_quit_poll();   // with every button up the game has its input again at once
-}
-int front_ios_quit_blocks_input(void) { return hq_blocks_input(g_hq.phase); }
-static void quit_close(void) {   // the app is leaving the foreground: whatever is shown closes, a Home still held needs a new press
-    if (g_hq.phase == HQ_IDLE || g_hq.phase == HQ_QUIT) return;
-    if (g_hq.phase == HQ_PROMPT || g_hq.phase == HQ_SETTLE) LOG("front end: quit prompt closed, the app left the foreground");
-    hq_cancel(&g_hq); quit_hide_hold(); quit_hide_prompt();
-}
-// The in-game menu's last item: "Quit <game>" (the prompt's title without its question mark), destructive, opening the prompt. A retained UIMenu (DmGameMenu.h)
-void *dm_quit_menu(void) {
-    quit_start();
-    NSString *title = [quit_text(HQ_TEXT_TITLE) stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"?？  "]];
-    UIAction *quit = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *a) { (void)a; quit_open(); }];
-    quit.attributes = UIMenuElementAttributesDestructive;
-    return (void *)CFBridgingRetain([UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[quit]]);
-}
-// The Home button setting for apps, once, when the first controller is there (GameController reads it only while one is connected): the Home hold works when
-// the app decides ("app"). Either way the in-game menu's Quit stays, as the gear stays with a controller
-void front_ios_quit_controllers(void) {
-    quit_start();
-#if defined(__IPHONE_27_0)
-    if (@available(iOS 27.0, *)) {
-        static int done; if (done || !g_hq_on) return;
-        int any = 0; for (GCController *c in GCController.controllers) if (c.extendedGamepad) any = 1;
-        if (!any) return;
-        done = 1;
-        GCControllerHomeButtonSettingCustomizationStatus by = GCControllerHomeButtonSettingCustomizationDefault; NSError *err = nil;
-        GCControllerHomeButtonSettingInAppAction v = [[GCControllerHomeButtonSettingsManager new] readControllerHomeButtonInAppAction:&by withError:&err];
-        LOG("front end: Home button in apps: %s (%s)%s%s", hq_in_app_name((long)v),
-            by == GCControllerHomeButtonSettingCustomizationUser ? "set by the player" : "the system's default", err ? ", " : "", err ? err.localizedDescription.UTF8String : "");
-        return;
-    }
-#endif
-    static int said; if (!said++) LOG("front end: the Home button setting is read on iOS 27, the Home hold works where the system lets the press through");
 }

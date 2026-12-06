@@ -12,7 +12,6 @@ static int fake_setxattr(const char *p, const char *name, const void *v, size_t 
 }
 #define setxattr fake_setxattr
 #include HLE_FS_SOURCE
-#include "bcat_absent.h" // standalone fixture: no calendar provider is linked
 #undef setxattr
 struct dm_flags g_flag; uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 0; }
@@ -110,7 +109,7 @@ int main(void) {
     CHECK(h_fs_MountSaveRO("FileRO", DM_GAME_PROGRAM_ID, uid) == 0x7d402u, "a save path that is a file: TargetNotFound, no exit");
     snprintf(p, sizeof p, "%s/remount", root); setenv("DM_SAVE", p, 1);
     CHECK(h_fs_MountSaveRO("savedata", 0, uid) == RES_OK && h_fs_IsMounted("savedata"), "mount an account save read-only under the game's save name");
-    CHECK(h_fs_MountSave("savedata", uid) == RES_PATH_EXISTS, "a mounted read-only name cannot be replaced without unmounting");
+    CHECK(h_fs_MountSave("savedata", uid) == RES_MOUNT_NAME_EXISTS, "a mounted read-only name cannot be replaced without unmounting");
     h_fs_Unmount("savedata");
     CHECK(!h_fs_IsMounted("savedata"), "unmount releases the read-only save name");
     CHECK(h_fs_MountSave("savedata", uid) == RES_OK, "remount that name as a writable save transaction");

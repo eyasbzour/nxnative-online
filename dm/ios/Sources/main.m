@@ -14,6 +14,7 @@
 #include "romfs_image.h"
 #include "romfs_identity.h"
 #include "player_env.h"
+#include "session_events.h"
 #ifndef DM_PLAYER_BUILD
 #define DM_PLAYER_BUILD 0
 #endif
@@ -130,6 +131,65 @@ static void romfs_identity_report(NSString *doc) {
     fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
 }
 
+static bool boot_switches(NSString *doc, NSString *res) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // A code variant's settings and RomFS overlay travel with its embedded executable. Load them together before the launcher or the host starts.
+    NSString *variant = [res stringByAppendingPathComponent:@"dm/variant"];
+    NSString *variantEnv = [variant stringByAppendingPathComponent:@"env.txt"];
+    NSString *variantRom = [variant stringByAppendingPathComponent:@"romfs"];
+    NSString *variantText = nil;
+    if ([fm fileExistsAtPath:variant]) {
+        variantText = [NSString stringWithContentsOfFile:variantEnv encoding:NSUTF8StringEncoding error:nil];
+        BOOL directory = NO;
+        if (!variantText.length || ![fm fileExistsAtPath:variantRom isDirectory:&directory] || !directory) {
+            snprintf(g_boot_message, sizeof g_boot_message, "This app's game variant is missing its settings or game data. Rebuild the app.");
+            fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
+            return false;
+        }
+    }
+    // Environment switch files (for on-device diagnostics: a sideloaded app cannot be given environment variables from outside): one KEY=VALUE per line, # starts a comment; Documents/env.txt takes precedence over dm/env.txt in the bundle (put there by build_ipa.sh's DM_ENV_FILE)
+    NSMutableArray<NSString *> *from_file = [NSMutableArray array], *from_launch = [NSMutableArray array];
+    for (char **e = environ; *e; e++) {   // set at launch (Xcode, devicectl): before the env files, and the launcher keeps them
+        const char *eq = strchr(*e, '='); NSString *k = eq && !strncmp(*e, "DM_", 3) ? [[NSString alloc] initWithBytes:*e length:(NSUInteger)(eq - *e) encoding:NSUTF8StringEncoding] : nil;
+        if (k) [from_launch addObject:k];
+    }
+#if DM_PLAYER_BUILD
+    // Player-facing choices belong to the launcher, including saved choices.
+    // Neither old diagnostic files nor bundled defaults may lock those rows.
+    NSMutableSet<NSString *> *launcher_keys = [NSMutableSet set];
+    NSData *settings_data = [NSData dataWithContentsOfFile:[res stringByAppendingPathComponent:@"dm/launcher.json"]];
+    NSDictionary *settings_file = settings_data ? [NSJSONSerialization JSONObjectWithData:settings_data options:0 error:nil] : nil;
+    for (NSDictionary *row in settings_file[@"settings"]) if ([row[@"env"] isKindOfClass:NSString.class]) [launcher_keys addObject:row[@"env"]];
+#endif
+    for (NSString *ef in @[variantEnv, [doc stringByAppendingPathComponent:@"env.txt"], [res stringByAppendingPathComponent:@"dm/env.txt"]]) {
+        BOOL required = [ef isEqualToString:variantEnv];
+        NSString *txt = required ? variantText : [NSString stringWithContentsOfFile:ef encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *raw in [txt componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            NSString *ln = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; NSRange eq = [ln rangeOfString:@"="];
+            if (!ln.length || [ln hasPrefix:@"#"] || eq.location == NSNotFound || !eq.location) continue;
+            NSString *k = [ln substringToIndex:eq.location], *v = [ln substringFromIndex:eq.location + 1];
+#if DM_PLAYER_BUILD
+            if (!required && (dm_player_diagnostic_key(k.UTF8String) || [launcher_keys containsObject:k] ||
+                ([launcher_keys containsObject:@"DM_METAL_HUD"] && [k isEqualToString:@"MTL_HUD_ENABLED"]))) continue;
+#endif
+            if (required || !getenv(k.UTF8String)) {
+                setenv(k.UTF8String, v.UTF8String, required);
+                [from_file addObject:k];
+                fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, v.UTF8String, required ? "variant/env.txt" : ef.lastPathComponent.UTF8String);
+            }
+        }
+    }
+    if (variantText) {
+        const char *extra = getenv("DM_ROMFS_OVERLAY");
+        if (extra && *extra) variantRom = [variantRom stringByAppendingFormat:@":%s", extra];
+        setenv("DM_ROMFS_OVERLAY", variantRom.fileSystemRepresentation, 1);
+        fprintf(stderr, "boot: embedded code variant's RomFS overlay is active\n");
+    }
+    setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
+    setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
+    return true;
+}
+
 static NSString *program_env(void);
 static int boot_env(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -145,35 +205,9 @@ static int boot_env(void) {
     NSString *log = [doc stringByAppendingPathComponent:@"log.txt"], *prev = [doc stringByAppendingPathComponent:@"log.prev.txt"];
     [fm removeItemAtPath:prev error:nil]; [fm moveItemAtPath:log toPath:prev error:nil];
     if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
-    // Environment switch files (for on-device diagnostics: a sideloaded app cannot be given environment variables from outside): one KEY=VALUE per line, # starts a comment; Documents/env.txt takes precedence over dm/env.txt in the bundle (put there by build_ipa.sh's DM_ENV_FILE)
-    NSMutableArray<NSString *> *from_file = [NSMutableArray array], *from_launch = [NSMutableArray array];
-    for (char **e = environ; *e; e++) {   // set at launch (Xcode, devicectl): before the env files, and the launcher keeps them
-        const char *eq = strchr(*e, '='); NSString *k = eq && !strncmp(*e, "DM_", 3) ? [[NSString alloc] initWithBytes:*e length:(NSUInteger)(eq - *e) encoding:NSUTF8StringEncoding] : nil;
-        if (k) [from_launch addObject:k];
-    }
-#if DM_PLAYER_BUILD
-    // Player-facing choices belong to the launcher, including saved choices.
-    // Neither old diagnostic files nor bundled defaults may lock those rows.
-    NSMutableSet<NSString *> *launcher_keys = [NSMutableSet set];
-    NSData *settings_data = [NSData dataWithContentsOfFile:[res stringByAppendingPathComponent:@"dm/launcher.json"]];
-    NSDictionary *settings_file = settings_data ? [NSJSONSerialization JSONObjectWithData:settings_data options:0 error:nil] : nil;
-    for (NSDictionary *row in settings_file[@"settings"]) if ([row[@"env"] isKindOfClass:NSString.class]) [launcher_keys addObject:row[@"env"]];
-#endif
-    for (NSString *ef in @[[doc stringByAppendingPathComponent:@"env.txt"], [[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:@"env.txt"]]) {
-        NSString *txt = [NSString stringWithContentsOfFile:ef encoding:NSUTF8StringEncoding error:nil];
-        for (NSString *raw in [txt componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-            NSString *ln = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]; NSRange eq = [ln rangeOfString:@"="];
-            if (!ln.length || [ln hasPrefix:@"#"] || eq.location == NSNotFound || !eq.location) continue;
-            NSString *k = [ln substringToIndex:eq.location], *v = [ln substringFromIndex:eq.location + 1];
-#if DM_PLAYER_BUILD
-            if (dm_player_diagnostic_key(k.UTF8String) || [launcher_keys containsObject:k] ||
-                ([launcher_keys containsObject:@"DM_METAL_HUD"] && [k isEqualToString:@"MTL_HUD_ENABLED"])) continue;
-#endif
-            if (!getenv(k.UTF8String)) { setenv(k.UTF8String, v.UTF8String, 0); [from_file addObject:k]; fprintf(stderr, "boot: env %s=%s (%s)\n", k.UTF8String, v.UTF8String, ef.lastPathComponent.UTF8String); }
-        }
-    }
-    setenv("DM_ENV_FILE_KEYS", [from_file componentsJoinedByString:@" "].UTF8String, 1);   // the launcher keeps what an env file set (LauncherSettings.swift)
-    setenv("DM_ENV_LAUNCH_KEYS", [from_launch componentsJoinedByString:@" "].UTF8String, 1);   // and what the launch environment set (docs/frontends.md, Saved choices)
+    bool switches_ok = boot_switches(doc, res);
+    dm_session_events_init(doc.fileSystemRepresentation, NULL, 1);   // before program_env so a missing variant or RomFS writes boot_failed
+    if (!switches_ok) { dm_session_events_end_boot_failed(); return 0; }
     front_hud_env();   // DM_METAL_HUD from the launch environment or an env file
     // On the M4 iPad Air, setting MTL_HUD_ENABLED at Play was too late. Apply the saved choice before UIApplicationMain (GitHub issue #840).
     const char *ignore_saved = getenv("DM_SAVED_CHOICES");
@@ -192,37 +226,20 @@ static int boot_env(void) {
     if (!getenv("DM_LANG") && [lang isKindOfClass:NSString.class] && lang.length) setenv("DM_LANG", lang.UTF8String, 0);
     fprintf(stderr, "boot: game language %s\n", getenv("DM_LANG") ?: "en-US");
     NSString *dm = program_env();
-    if (!dm) { romfs_identity_report(doc); fprintf(stderr, "boot: game files not found (Documents/romfs.img, Documents/romfs or <App>/romfs)\n"); return 0; }
+    if (!dm) { romfs_identity_report(doc); fprintf(stderr, "boot: game files not found (Documents/romfs.img, Documents/romfs or <App>/romfs)\n"); dm_session_events_end_boot_failed(); return 0; }
     setenv("DM_SAVE", [doc stringByAppendingPathComponent:@"save"].fileSystemRepresentation, 0);
     setenv("DM_TEMP", [doc stringByAppendingPathComponent:@"temp"].fileSystemRepresentation, 0);
     setenv("DM_ALBUM_DIR", [doc stringByAppendingPathComponent:@"album"].fileSystemRepresentation, 0);   // local album screenshots (hle_album.c), visible in Files; created lazily on first save
+    setenv("DM_SDCARD", [doc stringByAppendingPathComponent:@"sdmc"].fileSystemRepresentation, 0);   // SD card (hle_fs.c MountSdCard), visible in Files; created lazily on first mount
     setenv("DM_SYSTEM_DIR", [doc stringByAppendingPathComponent:@"system"].fileSystemRepresentation, 0);
     setenv("DM_GUEST_FILE_DIR", NSTemporaryDirectory().fileSystemRepresentation, 0);   // DM_GUEST_FILE (hle_svc.c) keeps the guest's memory in files there
     setenv("DM_FONT_DIR", [[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:@"font"].fileSystemRepresentation, 0);   // Shared-font stand-ins (standard.ttf / nintendo_ext.ttf): iOS lacks the macOS font path
     aoc_locate();   // add-on content: Documents/aoc, else <App>/aoc; an empty Documents/aoc explicitly selects no DLC
     NSString *pso = [res stringByAppendingPathComponent:@"pso"];   // the pipeline archive made offline (build_ipa.sh, dm/gfx/tools/pso_offline.py): the shader pairs' bases, which the device then does not build
     if ([fm fileExistsAtPath:pso]) setenv("DM_PSO_BUNDLE", pso.fileSystemRepresentation, 0);
-    // An app built with --nextendo (build_ipa.sh): the public service profile, unless an env file names another. hle_nextendo_routes.c takes only files of this
-    // user's, writable by no one else, and the installer may own the bundle's: a private copy in Library/Application Support each start
-    NSString *bundled = [res stringByAppendingPathComponent:@"dm/nextendo-services"];
-    if (!getenv("DM_NEXTENDO_ROUTES") && [fm fileExistsAtPath:[bundled stringByAppendingPathComponent:@"routes.tsv"]]) {
-        NSString *copy = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:@"nxnative/nextendo-services"];
-        BOOL ok = [fm createDirectoryAtPath:copy withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
-        // every file of the profile: routes.tsv, provider-ca.der, manifest.json and the pinned server certificates (<SHA-256>.der, dm/tools/nextendo_services.py)
-        NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:bundled error:nil];
-        ok = ok && files.count;
-        for (NSString *f in files) {
-            NSString *to = [copy stringByAppendingPathComponent:f];
-            ok = ok && [[NSData dataWithContentsOfFile:[bundled stringByAppendingPathComponent:f]] writeToFile:to atomically:YES] && !chmod(to.fileSystemRepresentation, 0600);
-        }
-        if (ok) setenv("DM_NEXTENDO_ROUTES", [copy stringByAppendingPathComponent:@"routes.tsv"].fileSystemRepresentation, 0);
-        else fprintf(stderr, "[RED] boot: the Nextendo service profile could not be copied to %s; Nextendo mode refuses every service\n", copy.fileSystemRepresentation);
-    }
     chdir(doc.fileSystemRepresentation);
     g_argv[0] = strdup("dmhost"); g_argv[1] = strdup(dm.fileSystemRepresentation); g_argc = 2;
-    // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts).
-    // Not with Nextendo's patched main (dm/nextendo, loader.c nextendo_main): which main loads follows the launcher's Network choice, so loading waits for Play
-    if (![fm fileExistsAtPath:[dm stringByAppendingPathComponent:@"nextendo/main.fixups.tsv"]]) dm_host_preload_start(g_argc, g_argv);
+    dm_host_preload_start(g_argc, g_argv);   // Module tables / relocation / takeover run early in the background, in parallel with UIKit startup (and the launcher: the settings it sets are read when the game starts)
     return 1;
 }
 
@@ -250,6 +267,28 @@ static NSString *program_env(void) {
         setenv("DM_EXEC_OUT", rec.fileSystemRepresentation, 0);
         dmdir = [dmdir stringByAppendingPathComponent:prog]; msl = [msl stringByAppendingPathComponent:prog];
         setenv("DM_APP_DM", dmdir.fileSystemRepresentation, 1);   // the launcher's settings (Launcher.swift)
+        // Expose every bundled program's RomFS and NVN shader library in the same DM_PROGRAMS table the Mac uses (hle_fs.c cross-program MountRom, nvn_mtl.m sibling shaders)
+        NSMutableString *rows = [NSMutableString stringWithString:@"# The programs of this iOS app (main.m; hle_fs.c, nvn_mtl.m)\n"];
+        for (NSString *tok in have) {
+            if (!tok.length) continue;
+            char *end = NULL; long idx = strtol(tok.UTF8String, &end, 10);
+            if (!end || *end || idx < 0 || idx > 0xfff) continue;
+            NSString *pk = [NSString stringWithFormat:@"p%ld", idx];
+            NSString *pdir = [res stringByAppendingPathComponent:pk];
+            NSString *pimg = [pdir stringByAppendingPathComponent:@"romfs.img"];
+            NSString *pfold = [pdir stringByAppendingPathComponent:@"romfs"];
+            BOOL isDir = NO;
+            NSString *prom = [fm fileExistsAtPath:pimg] ? pimg : ([fm fileExistsAtPath:pfold isDirectory:&isDir] && isDir ? pfold : nil);
+            NSString *pmsl = [[res stringByAppendingPathComponent:@"msl"] stringByAppendingPathComponent:pk];
+            NSString *pshmap = [[[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:pk] stringByAppendingPathComponent:@"shader_map.tsv"];
+            [rows appendFormat:@"%ld", idx];
+            if (prom) [rows appendFormat:@"\tDM_ROMFS=%@", prom];
+            if ([fm fileExistsAtPath:pmsl]) [rows appendFormat:@"\tDM_MSL_DIR=%@", pmsl];
+            if ([fm fileExistsAtPath:pshmap]) [rows appendFormat:@"\tDM_NVN_SHMAP=%@", pshmap];
+            [rows appendString:@"\n"];
+        }
+        NSString *ptsv = [doc stringByAppendingPathComponent:@"programs.tsv"];
+        if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
         fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
     }
     NSString *romfs = romfs_locate(prog);
@@ -291,6 +330,7 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 }
 // Replaces the Info.plist orientation list: Rotation (DM_ROTATION) can turn a phone upright, auto keeps the list (front_ios.m front_ios_app_orientations)
 - (UIInterfaceOrientationMask)application:(UIApplication *)a supportedInterfaceOrientationsForWindow:(UIWindow *)w { return front_ios_app_orientations(); }
+- (void)applicationWillTerminate:(UIApplication *)a { (void)a; dm_session_events_end_quit(); }
 @end
 
 // Scene lifecycle: create the window + hand focus events to front_ios.m

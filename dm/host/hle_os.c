@@ -63,6 +63,7 @@ static int detclock_cfg(void) {
 static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
 uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
 int guest_clock_pinned(void) { return atomic_load(&g_gdet_on) || atomic_load(&g_gfz); }
+int guest_clock_frozen(void) { return atomic_load(&g_gfz); }
 uint64_t guest_ns_at_host_time(uint64_t host_ns) {
     if (atomic_load(&g_gdet_on)) return atomic_load(&g_gdet);
     if (atomic_load(&g_gfz)) return atomic_load(&g_gfrozen);
@@ -90,7 +91,7 @@ static void guest_clock_freeze_apply(int on) {
     if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
     else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
 }
-// Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet):
+// Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet, 6 Mac focus pause):
 // freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
 // would release the clock early
 static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
@@ -100,7 +101,12 @@ static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_g
 // step or pipeline archive open (reasons 3 and 4: seconds on a slow disk or cold prebuild) let Vanillaware's main thread skip hundreds of frames and advance into texture teardown
 // before frame 1 finished (13 Sentinels: Aegis Rim, SIGSEGV at main+0x309128 / +0x309e28). Guest reads of the system counter (the cntpct gate, svc GetSystemTick) wait while any
 // GFZ_WAIT_MASK reason holds. Graphics host work can read the frozen clock during lifecycle and prepare waits so the graphics drain can finish.
-enum { GFZ_APPLET = 1u << DM_CLOCK_APPLET, GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_APPLET };
+enum {
+    GFZ_APPLET = 1u << DM_CLOCK_APPLET,
+    GFZ_MAC_FOCUS = 1u << DM_CLOCK_MAC_FOCUS,
+    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS,
+    GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_PARK_MASK,
+};
 static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;
 static void guest_wait_for(unsigned mask) {
     pthread_mutex_lock(&g_gfz_mu);
@@ -115,9 +121,10 @@ void guest_clock_read_wait(void) {
     guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
 }
 void guest_applet_wait(void) {
-    if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & GFZ_APPLET)) return;
+    unsigned mask = atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_PARK_MASK;
+    if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & mask)) return;
     dm_thread_native_wait(1);
-    guest_wait_for(GFZ_APPLET);
+    guest_wait_for(mask);
     dm_thread_native_wait(0);
 }
 void guest_clock_freeze_for(int reason, int on) {
@@ -187,9 +194,11 @@ static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, si
 static int g_sa_big_align;
 static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
 static void sa_init(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) ms = &g_mod[i];
-    g_sa_alloc = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator8AllocateEm") : NULL;
-    g_sa_alloc_al = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator8AllocateEmm") : NULL;
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
+    for (int i = 0; i < nms && !(g_sa_alloc && g_sa_alloc_al); i++) {
+        if (!g_sa_alloc) g_sa_alloc = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEm");
+        if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
+    }
     if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
     g_sa_big_align = DM_GAME_ALLOC_BIG_ALIGN;
     if (g_sa_big_align) LOG("StandardAllocator::Allocate: allocations ≥ 64 KB are 64 KB aligned (game profile alloc_big_align: memory pool storage, see hle_os.c)");

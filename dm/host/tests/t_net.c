@@ -1,390 +1,363 @@
-// Exercise the actual guest-facing HLE_FORCE entries, with real Darwin sockets as the peer.
-// Link hle_net.c, hle_offline.c, hle_net_backend.c, hle_bigstack.c and entry.S with a generated game_profile.h include path.
-#include "../hle.h"
-#include "../net_socket.h"
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
-#include <poll.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <time.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#include <sys/mman.h>
+// Network-mode nn::socket transport (DM_NETWORK=lan and DM_NETWORK=online, hle_net_backend.c) through the game's own entry points in hle_net.c, on real loopback sockets.
+// Offline behaviour without DM_NETWORK is t_net_loopback's and t_net_eventfd's, unchanged.
+#include "../hle_net.c"
+__thread _Atomic int dm_host_work;
 #include <assert.h>
-__thread _Atomic int dm_host_work;   // dm.h: hle_net.c's local service takes its lock with dm_host_mutex_lock, as the other socket tests define it
+#include <net/if.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 
-pthread_key_t g_keygate;
-extern uint64_t dm_gate_top[1024];
-extern const unsigned char dm_gate_stubs[];
-void dm_gate_nested(uint64_t sp) { (void)sp; abort(); }
-static _Atomic unsigned test_gate_next;
-static void *test_gate_stack(void) {
-    unsigned slot = atomic_fetch_add(&test_gate_next, 1); assert(slot < 1024);
-    void *stack = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    assert(stack != MAP_FAILED);
-    dm_gate_top[slot] = (uintptr_t)stack + (1 << 20);
-    pthread_setspecific(g_keygate, dm_gate_stubs + 16 * slot);
-    return stack;
-}
-__attribute__((constructor)) static void test_gate_key(void) { pthread_key_create(&g_keygate, NULL); (void)test_gate_stack(); }
-struct test_start { void *(*fn)(void *); void *arg; };
-static void *test_thread_start(void *p) {
-    struct test_start start = *(struct test_start *)p; free(p);
-    void *stack = test_gate_stack(), *value = start.fn(start.arg);
-    munmap(stack, 1 << 20); return value;
-}
-static int test_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
-    struct test_start *start = malloc(sizeof *start); assert(start); *start = (struct test_start){fn,arg};
-    int status = pthread_create(thread, attr, test_thread_start, start); if (status) free(start); return status;
-}
-#define pthread_create test_pthread_create
-static int checks, failures;
-static _Atomic int waits, wait_balance;
-static _Atomic int contexts_entered, contexts_left, invalid_contexts;
-static __thread int context_depth;
-static volatile sig_atomic_t sigpipe_count;
-static int resolver_abi;
-static void sigpipe(int signal) { (void)signal; sigpipe_count++; }
-#define CHECK(c, message) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL line %d: %s (guest errno=%d host errno=%d)\n", __LINE__, message, dm_net_errno(), errno); abort(); } } while (0)
-void dm_guest_host_wait_begin(void) { atomic_fetch_add(&waits, 1); atomic_fetch_add(&wait_balance, 1); }
-void dm_guest_host_wait_end(void) { atomic_fetch_sub(&wait_balance, 1); }
-uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
-void dm_guest_sleep_ns(int64_t ns) { struct timespec t = {ns / 1000000000, ns % 1000000000}; dm_guest_host_wait_begin(); nanosleep(&t, NULL); dm_guest_host_wait_end(); }
-// The offline EventFd waits in hle_net.c (hle_thread.c and hle_os.c in the host)
-void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec t = {ns / 1000000000, ns % 1000000000}; dm_guest_host_wait_begin(); pthread_cond_timedwait_relative_np(c, m, &t); dm_guest_host_wait_end(); }
-uint64_t guest_ns(void) { return now_ns(); }
+void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, NULL); }
+void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
+uint64_t guest_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
 int dm_detclock_enabled(void) { return 0; }
-void hle_bind_system_event(void *p, int clear) { (void)p; (void)clear; }
-void hle_signal_system_event(void *p) { (void)p; }
-void dm_applet_enter(const char *name) { (void)name; }
-void dm_applet_leave(void) {}
-void thr_svc_enter(uint64_t *registers, uint64_t pc) { if (!registers || !pc || context_depth) atomic_fetch_add(&invalid_contexts, 1); context_depth++; atomic_fetch_add(&contexts_entered, 1); }
-void thr_svc_leave(void) { if (context_depth != 1) atomic_fetch_add(&invalid_contexts, 1); context_depth--; atomic_fetch_add(&contexts_left, 1); }
-int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
-uint64_t gate_dispatch(uint64_t ret, uint64_t *registers) { (void)ret; (void)registers; abort(); }
-uint64_t unimpl_c(unsigned index, uint64_t *registers) { (void)index; (void)registers; abort(); }
-void dm_thread_returned(void) { abort(); }
-static int guest_errno;   // the game's own errno (its C library's __errno_location), which a failed socket call sets as Horizon's nn::socket does
-static int *guest_errno_location(void) { return &guest_errno; }
-void *guest_sym(const char *name) {
-    if (!strcmp(name, "__errno_location")) return (void *)guest_errno_location;
-    if (strstr(name, "GetAddrInfoEPKcS2_PK8addrinfoPPS3_")) return resolver_abi != 1 ? (void *)1 : NULL;
-    if (strstr(name, "GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_")) return resolver_abi != 0 ? (void *)1 : NULL;
-    return NULL;
+// The guest core is released around every host wait, and the calls balance
+static _Atomic int g_wait_depth, g_wait_entries;
+void dm_thread_native_wait(int entering) {
+    if (entering) { atomic_fetch_add(&g_wait_depth, 1); atomic_fetch_add(&g_wait_entries, 1); }
+    else assert(atomic_fetch_sub(&g_wait_depth, 1) > 0);
+}
+// Records the spans the transport prepares before the kernel writes guest memory
+static _Atomic(void *) g_prep_addr; static _Atomic size_t g_prep_len; static _Atomic int g_prep_count;
+void dm_guest_write_prepare(void *addr, size_t len) { atomic_store(&g_prep_addr, addr); atomic_store(&g_prep_len, len); atomic_fetch_add(&g_prep_count, 1); }
+// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares
+static __thread int g_game_errno;
+static int *game_errno_location(void) { return &g_game_errno; }
+void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno_location : NULL; }
+
+static int checks, failed;
+#define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
+static void address(uint8_t out[16], uint32_t ip, unsigned port) {   // Horizon's sockaddr_in: {u8 len, u8 family, u16 port, u32 address}, network order
+    uint8_t b[16] = {16, 2, (uint8_t)(port >> 8), (uint8_t)port, (uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip}; memcpy(out, b, sizeof b);
+}
+static unsigned port_of(const uint8_t a[16]) { return (unsigned)a[2] << 8 | a[3]; }
+static uint64_t ms_now(void) { return guest_ns() / 1000000; }
+static int bound(int type, uint8_t a[16]) {
+    int s = h_sk_Socket(2, type, 0); address(a, 0x7f000001, 0);
+    unsigned n = 16;
+    if (s < 0 || h_sk_Bind(s, a, 16) || h_sk_GetSockName(s, a, &n) || n != 16) return -1;
+    return s;
+}
+typedef struct { int fd; long result; int error; uint64_t took; } wait_arg;
+static void *blocked_recv(void *p) {
+    wait_arg *a = p; char b[8]; uint64_t t0 = ms_now();
+    a->result = h_sk_Recv(a->fd, b, sizeof b, 0); a->error = h_sk_GetLastError(); a->took = ms_now() - t0; return NULL;
+}
+static void *late_event(void *p) { dm_guest_sleep_ns(30000000); h_sk_EventFdWrite((int)(intptr_t)p, 1); return NULL; }
+static void *blocked_event_read(void *p) {
+    wait_arg *a = p; unsigned long c; uint64_t t0 = ms_now();
+    a->result = h_sk_EventFdRead(a->fd, &c); a->error = h_sk_GetLastError(); a->took = ms_now() - t0; return NULL;
 }
 
-static void *hook(const char *name) {
-    unsigned long bytes; const hle_force_ent *p = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
-    for (unsigned long i = 0; p && i < bytes / sizeof *p; i++) if (!strcmp(p[i].name, name)) return p[i].fn;
-    fprintf(stderr, "Missing hook: %s\n", name); abort();
+// Mock LAN discovery hooks verify decoupling, start-once in lan mode only, wifi_ipconfig priority, and additive broadcast fanout
+static _Atomic int g_lan_starts, g_lan_wifi_calls, g_lan_fanout_loopback;
+static void mock_lan_start(void) { atomic_fetch_add(&g_lan_starts, 1); }
+static unsigned mock_lan_peer_if(uint32_t addr) {
+    return (ntohl(addr) >> 24) == 127 ? if_nametoindex("lo0") : 0;
 }
-typedef int (*fn_socket)(int, int, int);
-typedef int (*fn_bind)(int, const void *, unsigned);
-typedef int (*fn_name)(int, void *, unsigned *);
-typedef int (*fn_int)(int);
-typedef int (*fn_fcntl)(int, int, int);
-typedef long (*fn_sendto)(int, const void *, unsigned long, int, const void *, unsigned);
-typedef long (*fn_recvfrom)(int, void *, unsigned long, int, void *, unsigned *);
-typedef int (*fn_option)(int, int, int, const void *, unsigned);
-typedef int (*fn_getoption)(int, int, int, void *, unsigned *);
-typedef int (*fn_poll)(void *, unsigned long, int);
-typedef int (*fn_select)(int, void *, void *, void *, void *);
-typedef int (*fn_void)(void);
-typedef void (*fn_vvoid)(void);
-typedef struct { uint8_t len, family; uint16_t port; uint32_t ip; uint8_t padding[8]; } address;
-#define GET(type, symbol) ((type)hook(symbol))
-#define SOCKET GET(fn_socket, "_ZN2nn6socket6SocketEiii")
-#define BIND GET(fn_bind, "_ZN2nn6socket4BindEiPK8sockaddrj")
-#define NAME GET(fn_name, "_ZN2nn6socket11GetSockNameEiP8sockaddrPj")
-#define PEER GET(fn_name, "_ZN2nn6socket11GetPeerNameEiP8sockaddrPj")
-#define CLOSE GET(fn_int, "_ZN2nn6socket5CloseEi")
-#define FCNTL GET(fn_fcntl, "_ZN2nn6socket5FcntlEiiz")
-#define SEND GET(fn_sendto, "_ZN2nn6socket6SendToEiPKvmiPK8sockaddrj")
-#define RECV GET(fn_recvfrom, "_ZN2nn6socket8RecvFromEiPvmiP8sockaddrPj")
-#define SETOPT GET(fn_option, "_ZN2nn6socket10SetSockOptEiiiPKvj")
-#define GETOPT GET(fn_getoption, "_ZN2nn6socket10GetSockOptEiiiPvPj")
-#define POLL GET(fn_poll, "_ZN2nn6socket4PollEP6pollfdmi")
-#define SELECT GET(fn_select, "_ZN2nn6socket6SelectEiP6fd_setS2_S2_P7timeval")
-static address addr(uint32_t ip, uint16_t port) { return (address){16, 2, htons(port), ip, {0}}; }
-static int native_udp(address *a) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in in = {.sin_len = sizeof in, .sin_family = AF_INET, .sin_addr.s_addr = a->ip, .sin_port = a->port};
-    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)&in, sizeof in) == 0, "native UDP peer bound");
-    socklen_t n = sizeof in; CHECK(getsockname(fd, (struct sockaddr *)&in, &n) == 0, "native peer port"); a->port = in.sin_port; return fd;
+static size_t mock_lan_peers(uint32_t *out, size_t cap) {
+    if (!atomic_load(&g_lan_fanout_loopback)) return 0;
+    if (out && cap) out[0] = htonl(0x7f000001);
+    return cap ? 1 : 0;
 }
-static void offline(void) {
-    unsetenv("DM_NETWORK");
-    CHECK(!dm_net_enabled() && SOCKET(2, 1, 6) == -1, "offline remains the default, no TCP socket created (UDP is the local service, t_net_loopback)");
-    CHECK(GET(fn_void, "_ZN2nn6socket12GetLastErrnoEv")() == 100, "offline reports actual Horizon ENETDOWN");
-    CHECK(GET(fn_void, "_ZN2nn4nifm18IsNetworkAvailableEv")() == 0, "offline NIFM unavailable");
-    fn_void on_hold = GET(fn_void, "_ZN2nn4nifm22IsNetworkRequestOnHoldEv"); on_hold();
-    GET(fn_vvoid, "_ZN2nn4nifm20SubmitNetworkRequestEv")();
-    CHECK(on_hold() == 1, "offline retains asynchronous request hold");
-    dm_guest_sleep_ns(60000000);
-    CHECK(GET(fn_void, "_ZN2nn4nifm22IsNetworkRequestOnHoldEv")() == 0 && !dm_nifm_available(), "offline request settles as unavailable");
-    CHECK(POLL(NULL, 0, 2) == 0, "offline idle poll remains a timed wait");
-    pid_t child = fork();
-    if (child == 0) { POLL(NULL, 0, -1); _exit(91); }
-    CHECK(child > 0, "start infinite offline poll in isolated child");
-    if (child > 0) { dm_guest_sleep_ns(150000000); int status = 0; CHECK(waitpid(child, &status, WNOHANG) == 0, "infinite offline poll never returns a fabricated100ms timeout"); kill(child, SIGTERM); CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status), "external process shutdown ends the infinite wait"); }
+static int mock_lan_wifi_ipconfig(uint32_t *addr, uint32_t *mask) {
+    atomic_fetch_add(&g_lan_wifi_calls, 1);
+    if (addr) *addr = htonl(0xc0a8010au);   // 192.168.1.10
+    if (mask) *mask = htonl(0xffffff00u);   // 255.255.255.0
+    return 0;
 }
-static void nifm(void) {
-    setenv("DM_NETWORK", "auto", 1); setenv("DM_NETWORK_INTERFACE", "lo0", 1);
-    GET(fn_vvoid, "_ZN2nn4nifm27SubmitNetworkRequestAndWaitEv")();
-    CHECK(dm_nifm_available(), "NIFM automatic request completes with real up interface");
-    uint32_t ip = 0, mask = 0, router = 1, dns1 = 0, dns2 = 0;
-    CHECK(dm_net_ipconfig(&ip, &mask, &router, &dns1, &dns2) == 0 && ip == htonl(0x7f000001) && mask == htonl(0xff000000) && router == 0, "actual loopback IP/mask and no invented router");
-    setenv("DM_NETWORK_INTERFACE", "no-such-interface", 1);
-    CHECK(dm_net_ipconfig(&ip, NULL, NULL, NULL, NULL) < 0 && ip == 0 && !dm_nifm_available(), "missing interface does not claim connectivity");
-    setenv("DM_NETWORK_INTERFACE", "lo0", 1);
-    GET(fn_vvoid, "_ZN2nn4nifm20CancelNetworkRequestEv")(); CHECK(!dm_nifm_available(), "cancel clears the request state");
-    uint8_t proxy[0xac]; memset(proxy, 0x5a, sizeof proxy);
-    CHECK(GET(uint32_t (*)(void *), "_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE")(proxy) == 0 && !proxy[0] && !proxy[0xa9] && proxy[0xaa] == 0x5a,
-          "a network mode answers the proxy setting as a console without a proxy: 0xaa zero bytes, nothing past them");
+static size_t mock_ldn_peers(uint32_t *out, size_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = htonl(0x7f000001u);
+    return 1;
 }
-static void udp(void) {
-    int guest = SOCKET(2, 2, 17); address local = addr(htonl(0x7f000001), 0), peer = local;
-    CHECK(guest >= 0 && BIND(guest, &local, sizeof local) == 0, "guest UDP socket binds");
-    unsigned n = sizeof local; CHECK(NAME(guest, &local, &n) == 0 && n == 16 && local.port != 0, "guest UDP actual bound address");
-    struct { uint8_t bytes[3], guard; } short_address = {{0}, 0xa5}; n = 3;
-    CHECK(NAME(guest, &short_address, &n) == 0 && n == 16 && short_address.guard == 0xa5, "truncated sockaddr writes only the caller capacity and reports full length");
-    int native = native_udp(&peer);
-    CHECK(SEND(guest, "guest", 5, 0, &peer, 16) == 5, "guest UDP transmits to a native socket");
-    char bytes[32] = {0}; struct sockaddr_in sender; socklen_t size = sizeof sender;
-    CHECK(recvfrom(native, bytes, sizeof bytes, 0, (struct sockaddr *)&sender, &size) == 5 && !memcmp(bytes, "guest", 5), "native peer received exact guest bytes");
-    CHECK(sendto(native, "host", 4, 0, (struct sockaddr *)&sender, size) == 4, "native peer replies");
-    dm_net_pollfd p = {guest, 1, 0}; CHECK(POLL(&p, 1, 1000) == 1 && (p.revents & 1), "poll translates readable event");
-    address from = {0}; n = sizeof from; CHECK(RECV(guest, bytes, sizeof bytes, 2, &from, &n) == 4 && from.port == peer.port, "peek returns source without consuming");
-    CHECK(RECV(guest, bytes, sizeof bytes, 0, NULL, NULL) == 4 && !memcmp(bytes, "host", 4), "guest consumes native datagram");
-    CHECK(FCNTL(guest, 4, 0x800) == 0 && FCNTL(guest, 3, 0) == 0x800, "nonblock flag translated from Horizon0x800");
-    CHECK(FCNTL(guest, 4, 0x802) == 0 && FCNTL(guest, 3, 0) == 0x800, "NEX read/write access bits do not invalidate F_SETFL");
-    CHECK(RECV(guest, bytes, sizeof bytes, 0, NULL, NULL) < 0 && dm_net_errno() == 11, "nonblock recv reports Horizon EAGAIN11");
-    CHECK(FCNTL(guest, 4, 2) == 0 && FCNTL(guest, 3, 0) == 0, "read/write bits alone restore blocking mode without changing native ownership");
-    CHECK(RECV(guest, bytes, sizeof bytes, 0x80, NULL, NULL) < 0 && dm_net_errno() == 11, "per-call DONTWAIT0x80 translated");
-    uint32_t timeout = 25; CHECK(SETOPT(guest, 0xffff, 0x1006, &timeout, 4) == 0, "receive timeout milliseconds accepted");
-    uint64_t start = now_ns(); CHECK(RECV(guest, bytes, sizeof bytes, 0, NULL, NULL) < 0 && dm_net_errno() == 11 && now_ns() - start >= 20000000, "blocking recv timeout waits and reports EAGAIN");
-    timeout = 0; CHECK(SETOPT(guest, 0xffff, 0x1006, &timeout, 4) == 0, "timeout cleared");
-    timeout = 123; n = 4; CHECK(GETOPT(guest, 0xffff, 0x1006, &timeout, &n) == 0 && timeout == 0, "zero timeout roundtrips as infinite, never uint32 minus one");
-    int one = 1, value = 0; n = 4; CHECK(SETOPT(guest, 0xffff, 0x20, &one, 4) == 0 && GETOPT(guest, 0xffff, 0x20, &value, &n) == 0 && value, "broadcast option is real");
-    uint64_t read[16] = {0}, write[16] = {0}; read[guest >> 6] |= 1ull << (guest & 63); write[guest >> 6] |= 1ull << (guest & 63); int64_t tv[2] = {0, 0};
-    CHECK(SELECT(guest + 1, read, write, NULL, tv) == 1 && !read[guest >> 6] && write[guest >> 6], "select fd_set layout and output bits translated");
-    // gRPC's reads and writes: SendMsg gathers its iovecs into one datagram, RecvMsg scatters one into its iovecs and reports the sender (Horizon's 0x30-byte msghdr)
-    typedef struct { void *base; uint64_t len; } iovec_h; typedef struct { void *name; uint32_t namelen, pad0; iovec_h *iov; int32_t iovlen, pad1; void *control; uint32_t controllen; int32_t flags; } msghdr_h;
-    typedef long (*fn_msg)(int, void *, int);
-    iovec_h out_iov[2] = {{"abc", 3}, {"defg", 4}}; msghdr_h out_msg = {&peer, 16, 0, out_iov, 2, 0, NULL, 0, 0};
-    CHECK(GET(fn_msg, "nnsocketSendMsg")(guest, &out_msg, 0) == 7, "SendMsg gathers two iovecs");
-    size = sizeof sender; CHECK(recvfrom(native, bytes, sizeof bytes, 0, (struct sockaddr *)&sender, &size) == 7 && !memcmp(bytes, "abcdefg", 7), "native peer received the gathered bytes in order");
-    CHECK(sendto(native, "scatter", 7, 0, (struct sockaddr *)&sender, size) == 7, "native peer replies for RecvMsg");
-    char head[3] = {0}, tail[10] = {0}; iovec_h in_iov[2] = {{head, 3}, {tail, 10}}; address src = {0}; uint8_t control[8];
-    msghdr_h in_msg = {&src, sizeof src, 0, in_iov, 2, 0, control, sizeof control, 0x55};
-    CHECK(GET(fn_msg, "nnsocketRecvMsg")(guest, &in_msg, 0) == 7 && !memcmp(head, "sca", 3) && !memcmp(tail, "tter", 4) && in_msg.namelen == 16 && src.port == peer.port && !in_msg.controllen && !in_msg.flags,
-          "RecvMsg scatters one datagram, reports its sender and no ancillary data");
-    out_msg.control = control; out_msg.controllen = sizeof control; CHECK(GET(fn_msg, "nnsocketSendMsg")(guest, &out_msg, 0) < 0 && dm_net_errno() == 95, "SendMsg refuses ancillary data rather than drop it");
-    out_msg.control = NULL; out_msg.controllen = 0; out_msg.iovlen = -1; CHECK(GET(fn_msg, "nnsocketSendMsg")(guest, &out_msg, 0) < 0 && dm_net_errno() == 22, "SendMsg rejects a negative iovec count");
-    out_msg.iovlen = 2; out_iov[1].len = 1ull << 40;
-    CHECK(GET(fn_msg, "nnsocketSendMsg")(guest, &out_msg, 0) < 0 && dm_net_errno() == 40, "a datagram over the message limit fails with EMSGSIZE before its iovecs are read"); out_iov[1].len = 4;
-    CHECK(sendto(native, "truncated", 9, 0, (struct sockaddr *)&sender, size) == 9, "native peer sends a datagram longer than the iovecs");
-    char small[4] = {0}; iovec_h small_iov = {small, 4}; msghdr_h cut = {NULL, 0, 0, &small_iov, 1, 0, NULL, 0, 0};
-    CHECK(GET(fn_msg, "nnsocketRecvMsg")(guest, &cut, 0) == 4 && !memcmp(small, "trun", 4) && cut.flags == 0x10, "a datagram longer than the iovecs is cut to them and reports MSG_TRUNC");
-    int first_close = CLOSE(guest), repeated_close = CLOSE(guest);
-    CHECK(first_close == 0 && repeated_close < 0 && dm_net_errno() == 9, "close owns guest socket only, second close EBADF");
-    close(native);
-}
-typedef struct { int socket; int result; int error; } blocked_call;
-static void *blocked_recv(void *opaque) { blocked_call *c = opaque; char byte; c->result = (int)RECV(c->socket, &byte, 1, 0, NULL, NULL); c->error = dm_net_errno(); return NULL; }
-typedef int (*fn_efd)(unsigned long, int);
-typedef int (*fn_efd_read)(int, unsigned long *);
-typedef int (*fn_efd_write)(int, unsigned long);
-#define EFD GET(fn_efd, "_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE")
-#define EFD_READ GET(fn_efd_read, "_ZN2nn6socket11EventFdReadEiPm")
-#define EFD_WRITE GET(fn_efd_write, "_ZN2nn6socket12EventFdWriteEim")
-static void *blocked_efd_read(void *opaque) { blocked_call *c = opaque; unsigned long v = 0; c->result = EFD_READ(c->socket, &v) == 0 ? (int)v : -1; c->error = dm_net_errno(); return NULL; }
-// A network mode's event descriptors are slots of the transport's socket table (dm_net_eventfd): one numbering, and Poll and Select see sockets and event descriptors together
-static void eventfd_net(void) {
-    int udp = SOCKET(2, 2, 17), efd = EFD(0, 6);
-    CHECK(udp >= 0 && efd >= 0 && efd != udp && efd < 1024, "a network-mode event descriptor takes a number of the socket table");
-    dm_net_pollfd p[2] = {{udp, 1, 0}, {efd, 1 | 4, 0}};
-    CHECK(POLL(p, 2, 0) == 1 && !p[0].revents && p[1].revents == 4, "an unsignaled event descriptor is writable, not readable, beside a quiet socket");
-    unsigned long v = 0;
-    CHECK(EFD_READ(efd, &v) < 0 && dm_net_errno() == 11, "a nonblocking read of a zero counter is EAGAIN");
-    CHECK(EFD_WRITE(efd, 2) == 0 && EFD_WRITE(efd, 3) == 0, "writes add to the counter");
-    p[0].revents = p[1].revents = 0;
-    CHECK(POLL(p, 2, 1000) == 1 && (p[1].revents & 1) && !p[0].revents, "a written counter wakes Poll, the quiet socket stays quiet");
-    uint64_t read[16] = {0}; read[efd >> 6] |= 1ull << (efd & 63); read[udp >> 6] |= 1ull << (udp & 63); int64_t tv[2] = {0, 0}; int top = (efd > udp ? efd : udp) + 1;
-    CHECK(SELECT(top, read, NULL, NULL, tv) == 1 && (read[efd >> 6] >> (efd & 63) & 1) && !(read[udp >> 6] >> (udp & 63) & 1), "Select sees the event descriptor beside the socket");
-    CHECK(EFD_READ(efd, &v) == 0 && v == 5, "a counter read takes the whole count");
-    p[1].revents = 0; CHECK(POLL(&p[1], 1, 0) == 1 && !(p[1].revents & 1), "a drained counter is no longer readable");
-    CHECK(SEND(efd, "x", 1, 0, NULL, 0) < 0 && dm_net_errno() == 88, "a socket operation on an event descriptor fails with ENOTSOCK");
-    CHECK(CLOSE(efd) == 0 && EFD_WRITE(efd, 1) < 0 && dm_net_errno() == 9, "close frees the event descriptor");
-    int sem = EFD(2, 1);
-    CHECK(sem >= 0 && EFD_READ(sem, &v) == 0 && v == 1 && EFD_READ(sem, &v) == 0 && v == 1, "a semaphore descriptor reads one at a time");
-    blocked_call call = {.socket = sem}; pthread_t t; CHECK(pthread_create(&t, NULL, blocked_efd_read, &call) == 0, "start a blocked event read");
-    dm_guest_sleep_ns(30000000); CHECK(EFD_WRITE(sem, 1) == 0, "write while a reader waits");
-    CHECK(pthread_join(t, NULL) == 0 && call.result == 1, "the blocked read wakes with the written count");
-    call = (blocked_call){.socket = sem}; CHECK(pthread_create(&t, NULL, blocked_efd_read, &call) == 0, "start a second blocked event read");
-    dm_guest_sleep_ns(30000000); CHECK(CLOSE(sem) == 0, "close while a reader waits");
-    CHECK(pthread_join(t, NULL) == 0 && call.result < 0 && call.error == 9, "the reader of a closed event descriptor fails with EBADF");
-    CHECK(CLOSE(udp) == 0, "the socket beside them closes");
-}
-static void concurrency(void) {
-    int guest = SOCKET(2, 2, 17); address a = addr(htonl(0x7f000001), 0); CHECK(BIND(guest, &a, 16) == 0, "blocking socket bound");
-    blocked_call call = {.socket = guest}; pthread_t t; CHECK(pthread_create(&t, NULL, blocked_recv, &call) == 0, "start blocked guest recv");
-    dm_guest_sleep_ns(30000000); CHECK(CLOSE(guest) == 0, "concurrent close removes the slot");
-    int reused = SOCKET(2, 2, 17); CHECK(reused == guest, "guest slot reused");
-    CHECK(pthread_join(t, NULL) == 0 && call.result < 0 && call.error == 9, "old waiter cancels with EBADF and never reads reused socket");
-    CHECK(CLOSE(reused) == 0, "reused socket remains intact");
-}
-typedef struct { int fd; } writer_args;
-static void *split_writer(void *opaque) { writer_args *a = opaque; send(a->fd, "12", 2, 0); dm_guest_sleep_ns(25000000); send(a->fd, "34", 2, 0); return NULL; }
-static void tcp(void) {
-    int server = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001)};
-    CHECK(server >= 0 && bind(server, (struct sockaddr *)&a, sizeof a) == 0 && listen(server, 1) == 0, "native TCP listener");
-    socklen_t size = sizeof a; getsockname(server, (struct sockaddr *)&a, &size); address destination = addr(a.sin_addr.s_addr, 0); destination.port = a.sin_port;
-    int guest = SOCKET(2, 1, 6); CHECK(GET(fn_bind, "_ZN2nn6socket7ConnectEiPK8sockaddrj")(guest, &destination, 16) == 0, "guest blocking connect completes on readiness");
-    int native = accept(server, NULL, NULL); CHECK(native >= 0, "native accepts guest connection");
-    address remote; unsigned n = 16; CHECK(PEER(guest, &remote, &n) == 0 && remote.port == destination.port, "guest peer address translated");
-    writer_args args = {native}; pthread_t t; pthread_create(&t, NULL, split_writer, &args); char bytes[8] = {0};
-    CHECK(RECV(guest, bytes, 4, 0x40, NULL, NULL) == 4 && !memcmp(bytes, "1234", 4), "WAITALL gathers partial TCP arrivals"); pthread_join(t, NULL);
-    CHECK(SEND(guest, "ok", 2, 0, NULL, 0) == 2 && recv(native, bytes, sizeof bytes, 0) == 2 && !memcmp(bytes, "ok", 2), "guest TCP send to native peer");
-    close(native); CHECK(RECV(guest, bytes, 4, 0, NULL, NULL) == 0, "TCP orderly EOF");
-    CHECK(GET(int (*)(int,int), "_ZN2nn6socket8ShutdownEii")(guest, 1) == 0, "guest shutdown translates write direction");
-    CHECK(SEND(guest, "closed", 6, 0, NULL, 0) < 0 && dm_net_errno() == 32 && !sigpipe_count, "send after shutdown reports EPIPE without raising host SIGPIPE"); CLOSE(guest);
-    guest = SOCKET(2, 1, 6); CHECK(FCNTL(guest, 4, 0x802) == 0, "TCP set nonblock with actual NEX F_SETFL flags");
-    int connected = GET(fn_bind, "_ZN2nn6socket7ConnectEiPK8sockaddrj")(guest, &destination, 16);
-    CHECK(connected == 0 || (connected < 0 && dm_net_errno() == 115), "nonblocking connect reports Horizon EINPROGRESS115");
-    dm_net_pollfd pending = {guest, 4, 0}; CHECK(POLL(&pending, 1, 1000) == 1 && (pending.revents & 4), "nonblocking connect becomes writable");
-    int error = -1; n = 4; CHECK(GETOPT(guest, 0xffff, 0x1007, &error, &n) == 0 && error == 0, "SO_ERROR completes nonblocking connect");
-    native = accept(server, NULL, NULL); CHECK(native >= 0, "native accepts nonblocking client"); close(native); CLOSE(guest); close(server);
-    int listener = SOCKET(2, 1, 6); address local = addr(htonl(0x7f000001), 0); n = 16;
-    CHECK(BIND(listener, &local, 16) == 0 && NAME(listener, &local, &n) == 0 && GET(int (*)(int,int), "_ZN2nn6socket6ListenEii")(listener, 1) == 0, "guest TCP listener");
-    int client = socket(AF_INET, SOCK_STREAM, 0); CHECK(client >= 0, "native client socket"); a.sin_port = local.port; CHECK(connect(client, (struct sockaddr *)&a, sizeof a) == 0, "native connects guest listener");
-    n = 16; int accepted = GET(fn_name, "_ZN2nn6socket6AcceptEiP8sockaddrPj")(listener, &remote, &n); CHECK(accepted >= 0 && accepted != listener && remote.ip == htonl(0x7f000001), "guest accept allocates a separate owned descriptor");
-    close(client); CLOSE(accepted); CLOSE(listener);
-}
-static void errors_and_resolver(void) {
-    CHECK(SOCKET(28, 2, 17) < 0 && dm_net_errno() == 97, "IPv6 rejected with correct family error");
-    guest_errno = 0; CHECK(SOCKET(28, 2, 17) < 0 && guest_errno == 97, "a failed socket call sets the game's own errno, as Horizon's errno is the C library's");
-    guest_errno = 115; CHECK(GET(int (*)(void), "_ZN2nn6socket12GetLastErrnoEv")() == 115, "GetLastErrno reads the game's errno, as detail::GetLastErrno does");
-    CHECK(SOCKET(2, 3, 0) < 0 && dm_net_errno() == 94, "raw socket rejected");
-    CHECK(SOCKET(2, 1, 17) < 0 && dm_net_errno() == 93, "protocol mismatch rejected");
-    int guest = SOCKET(2, 2, 17); address a = addr(htonl(0x7f000001), 0);
-    CHECK(BIND(guest, &a, 3) < 0 && dm_net_errno() == 22, "short sockaddr rejected");
-    CHECK(BIND(guest, NULL, 16) < 0 && dm_net_errno() == 14, "null sockaddr rejected");
-    CHECK(FCNTL(guest, 4, 4) < 0 && dm_net_errno() == 22, "Darwin nonblock numeric flag not accidentally accepted");
-    int one = 1; CHECK(SETOPT(guest, 0xffff, 0x7777, &one, 4) < 0 && dm_net_errno() == 92, "unsupported option fails honestly");
-    dm_net_pollfd bad = {999, 1, 0}; CHECK(POLL(&bad, 1, 0) == 1 && bad.revents == 32, "poll invalid guest descriptor returns NVAL");
-    int saved = fcntl(0, F_GETFD); dm_net_pollfd malformed[3] = {{guest, 0x4000, 0}, {guest, 1, 0}, {guest, 1, 0}};
-    CHECK(POLL(malformed, 3, 0) < 0 && fcntl(0, F_GETFD) == saved, "poll validation never closes unborrowed host descriptors");
-    CHECK(POLL(NULL, 1, 0) < 0 && dm_net_errno() == 14 && POLL(NULL, UINT64_MAX, 0) < 0, "poll null/overflow rejected");
-    int64_t badtime[2] = {0, 1000000}; CHECK(SELECT(1, NULL, NULL, NULL, badtime) < 0 && dm_net_errno() == 22, "select invalid timeval rejected");
-    CLOSE(guest);
-    typedef int (*fn_gai)(const char *, const char *, const void *, void **);
-    dm_net_addrinfo hints = {.family = 2, .type = 2, .flags = 4 | 8}; void *out = NULL;
-    CHECK(GET(fn_gai, "_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_")("127.0.0.1", "12345", &hints, &out) == 0 && out, "numeric getaddrinfo through guest hook");
-    if (out) { dm_net_addrinfo_legacy *p = out; CHECK(p->family == 2 && p->type == 2 && p->addrlen == 16 && ((address *)p->addr)->port == htons(12345), "SDK4 addrinfo address pointer at32, wire port and address correct"); p->next = (void *)0xdeadbeef; dm_net_freeaddrinfo(out); dm_net_freeaddrinfo(out); CHECK(dm_net_errno() == 22, "resolver free uses owned allocations, ignores corrupted guest next and double free"); }
-    CHECK(GET(fn_gai, "_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_")("127.0.0.1", "12345", &hints, &out) == 0 && out, "modern named AddrInfo uses its separate hook");
-    if (out) { dm_net_addrinfo *p = out; CHECK(p->family == 2 && p->addrlen == 16 && ((address *)p->addr)->port == htons(12345), "modern AddrInfo address pointer at24 translated separately"); dm_net_freeaddrinfo(out); }
-    resolver_abi = 0;
-    CHECK(GET(fn_gai, "nnsocketGetAddrInfo")("127.0.0.1", "1", &hints, &out) == 0 && out && ((dm_net_addrinfo_legacy *)out)->addr, "C resolver selects the exported legacy SDK ABI"); dm_net_freeaddrinfo(out);
-    resolver_abi = 1;
-    CHECK(GET(fn_gai, "nnsocketGetAddrInfo")("127.0.0.1", "1", &hints, &out) == 0 && out && ((dm_net_addrinfo *)out)->addr, "C resolver selects the exported modern SDK ABI"); dm_net_freeaddrinfo(out);
-    resolver_abi = 2;
-    CHECK(GET(fn_gai, "nnsocketGetAddrInfo")("127.0.0.1", "1", &hints, &out) == 0 && out && ((dm_net_addrinfo_legacy *)out)->addr, "C resolver takes the C struct addrinfo layout when an SDK exports both (Wonder 1.2.1)"); dm_net_freeaddrinfo(out); resolver_abi = 0;
-    CHECK(dm_net_getaddrinfo("127.0.0.1", "1", &(dm_net_addrinfo){.family = 28}, &out) == 5 && !out, "unsupported resolver family returns EAI_FAMILY");
-    CHECK(GET(void *(*)(const char *), "_ZN2nn6socket13GetHostByNameEPKc")("127.0.0.1") != NULL, "automatic mode resolves a real numeric LAN peer through legacy hostent");
-    CHECK(GET(void *(*)(const char *), "_ZN2nn6socket13GetHostByNameEPKc")("localhost") != NULL, "local mode resolves the host loopback name without an online provider");
-}
-static void broadcast(void) {
-    unsetenv("DM_NETWORK_INTERFACE"); uint32_t ip, mask;
-    if (dm_net_ipconfig(&ip, &mask, NULL, NULL, NULL)) { CHECK(0, "broadcast requires an up real network interface"); return; }
-    address destination = addr(0, 0); int native = native_udp(&destination); destination.ip = htonl(0xffffffff);
-    int guest = SOCKET(2, 2, 17), one = 1; CHECK(SETOPT(guest, 0xffff, 0x20, &one, 4) == 0, "broadcast enabled");
-    address source = addr(ip, 0); CHECK(BIND(guest, &source, sizeof source) == 0, "broadcast sender uses the actual NIFM interface");
-    const char message[] = "nxnative LAN transport test";
-    CHECK(SEND(guest, message, sizeof message, 0, &destination, sizeof destination) == sizeof message, "guest sends real limited broadcast");
-    struct pollfd p = {native, POLLIN, 0}; CHECK(poll(&p, 1, 1000) == 1, "native peer receives guest limited broadcast");
-    if (p.revents & POLLIN) { char bytes[64]; CHECK(recv(native, bytes, sizeof bytes, 0) == sizeof message && !memcmp(bytes, message, sizeof message), "broadcast payload preserved"); }
-    CLOSE(guest); close(native); setenv("DM_NETWORK_INTERFACE", "lo0", 1);
-}
-static void discovery_peer(void) {
-    address peer = addr(htonl(0x7f000001), 0);
-    int native = native_udp(&peer), guest = SOCKET(2, 2, 17);
-    char bytes[16];
-    dm_net_set_multicast_allowed(0);
-    address discovery = peer; discovery.ip = htonl(UINT32_MAX);
-    unsetenv("DM_NET_DISCOVERY_PEER");
-    CHECK(SEND(guest, "blocked", 7, 0, &discovery, 16) == -1 && dm_net_errno() == 99,
-          "a loopback-only adapter cannot trigger an automatic LAN sweep");
-    setenv("DM_NET_DISCOVERY_PEER", "127.0.0.1", 1);
-    CHECK(SEND(guest, "discovery", 9, 0, &discovery, 16) == 9,
-          "explicit unicast discovery works without multicast entitlement");
-    struct pollfd ready = {native, POLLIN, 0};
-    CHECK(poll(&ready, 1, 1000) == 1 && recv(native, bytes, sizeof bytes, 0) == 9 && !memcmp(bytes, "discovery", 9),
-          "actual unicast peer receives unchanged discovery bytes");
-    setenv("DM_NET_DISCOVERY_PEER", "invalid", 1);
-    CHECK(SEND(guest, "invalid", 7, 0, &discovery, 16) == -1 && dm_net_errno() == 22,
-          "malformed discovery peer fails explicitly");
-    CHECK(SEND(guest, "ordinary", 8, 0, &peer, 16) == 8,
-          "ordinary unicast ignores discovery override");
-    CHECK(poll(&ready, 1, 1000) == 1 && recv(native, bytes, sizeof bytes, 0) == 8 && !memcmp(bytes, "ordinary", 8),
-          "ordinary unicast keeps original destination and bytes");
-    setenv("DM_NET_DISCOVERY_PEER", "224.0.0.1", 1);
-    CHECK(SEND(guest, "invalid", 7, 0, &discovery, 16) == -1 && dm_net_errno() == 22,
-          "multicast address cannot masquerade as explicit unicast peer");
-    uint32_t target;
-    unsetenv("DM_NET_DISCOVERY_PEER");
-    dm_net_set_multicast_allowed(1);
-    CHECK(dm_net_discovery_target(discovery.ip, &target) == 0 && target == discovery.ip,
-          "capable host retains native discovery destination");
-    CLOSE(guest); close(native);
-}
-// The UDP watch: a socket that sends and never receives is logged once, 2 s after its first send (hle_net_backend.c net_udp_note)
-static void udp_unheard(void) {
-    int guest = SOCKET(2, 2, 17); address local = addr(htonl(0x7f000001), 0), peer = local;
-    CHECK(guest >= 0 && BIND(guest, &local, sizeof local) == 0, "UDP watch socket binds");
-    int native = native_udp(&peer);   // bound, never answers
-    char path[] = "/tmp/t_net_watch_XXXXXX"; int log = mkstemp(path), saved = dup(2);
-    fflush(stderr); dup2(log, 2);
-    SEND(guest, "a", 1, 0, &peer, 16); struct timespec wait = {2, 200000000}; nanosleep(&wait, NULL); SEND(guest, "b", 1, 0, &peer, 16);
-    fflush(stderr); dup2(saved, 2); close(saved);
-    char text[512] = {0}; lseek(log, 0, SEEK_SET); ssize_t got = read(log, text, sizeof text - 1); close(log); unlink(path);
-    char want[96]; snprintf(want, sizeof want, "net: UDP socket %d: nothing received 2 s after its first send (2 sent so far)", guest);
-    CHECK(got > 0 && strstr(text, want), "a UDP socket that sent for 2 s and heard nothing is logged once, with its count");
-    close(native); CLOSE(guest);
-}
-// The UDP watch per peer: of two peers that answered, the one that stops while the socket still sends to it is logged by its number, with the other
-// still heard (hle_net_backend.c net_udp_peer_lines)
-static void udp_peer_quiet(void) {
-    int guest = SOCKET(2, 2, 17); address local = addr(htonl(0x7f000001), 0), first = local, second = local, mine = {0}; unsigned n = sizeof mine;
-    CHECK(guest >= 0 && BIND(guest, &local, sizeof local) == 0 && NAME(guest, &mine, &n) == 0, "UDP peer watch socket binds");
-    int a = native_udp(&first), b = native_udp(&second);
-    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_addr.s_addr = mine.ip, .sin_port = mine.port};
-    char path[] = "/tmp/t_net_peers_XXXXXX"; int log = mkstemp(path), saved = dup(2); uint8_t byte[8];
-    fflush(stderr); dup2(log, 2);
-    SEND(guest, "a", 1, 0, &first, 16); SEND(guest, "b", 1, 0, &second, 16);   // peer #1, peer #2
-    sendto(a, "1", 1, 0, (struct sockaddr *)&to, sizeof to); sendto(b, "2", 1, 0, (struct sockaddr *)&to, sizeof to);
-    struct timespec step = {0, 200000000};
-    for (int i = 0; i < 12; i++) {   // 2.4 s: both still sent to, only the second answers
-        nanosleep(&step, NULL);
-        if (i) sendto(b, "2", 1, 0, (struct sockaddr *)&to, sizeof to);
-        while (RECV(guest, byte, sizeof byte, 0x80, NULL, NULL) > 0) {}
-        SEND(guest, "a", 1, 0, &first, 16); SEND(guest, "b", 1, 0, &second, 16);
-    }
-    fflush(stderr); dup2(saved, 2); close(saved);
-    char text[4096] = {0}; lseek(log, 0, SEEK_SET); ssize_t got = read(log, text, sizeof text - 1); close(log); unlink(path);
-    char want[160]; snprintf(want, sizeof want, "[RED] net: UDP socket %d: peer #1 sent nothing for 2 s while still sent to; 1 other peer still heard", guest);
-    CHECK(got > 0 && strstr(text, want) && !strstr(text, "peer #2 sent nothing"), "the peer that stopped is logged by its number, with the other still heard");
-    close(a); close(b); CLOSE(guest);
-}
+static const dm_lan_hooks_t g_mock_hooks = {
+    .start = mock_lan_start,
+    .peer_interface = mock_lan_peer_if,
+    .peer_addresses = mock_lan_peers,
+    .wifi_ipconfig = mock_lan_wifi_ipconfig,
+};
+
 int main(int argc, char **argv) {
-    struct sigaction sa = {.sa_handler = sigpipe}; sigemptyset(&sa.sa_mask); sigaction(SIGPIPE, &sa, NULL);
-    offline(); nifm(); udp(); udp_unheard(); udp_peer_quiet(); eventfd_net(); concurrency(); tcp(); errors_and_resolver(); discovery_peer();
-    if (argc == 2 && !strcmp(argv[1], "--no-broadcast")) puts("broadcast test skipped explicitly (requires local-network permission for this test executable)"); else broadcast();
-    GET(fn_vvoid, "_ZN2nn6socket8FinalizeEv")();
-    CHECK(atomic_load(&waits) > 0 && atomic_load(&wait_balance) == 0, "all host waits yield and restore guest execution");
-    CHECK(atomic_load(&contexts_entered) > 0 && atomic_load(&contexts_entered) == atomic_load(&contexts_left) && !atomic_load(&invalid_contexts), "blocking guest hooks publish and leave balanced register contexts");
-    printf("network hooks: %d checks, %d failures\n", checks, failures); return failures ? 1 : 0;
+    int online = argc > 1 && !strcmp(argv[1], "--online");
+    dm_net_set_lan_hooks(&g_mock_hooks);
+    setenv("DM_NETWORK", online ? "online" : "lan", 1);
+    CHECK(dm_net_enabled(), "DM_NETWORK turns the transport on");
+    CHECK(dm_net_mode() == (online ? DM_NET_ONLINE : DM_NET_LAN), "dm_net_mode matches DM_NETWORK");
+    CHECK(dm_net_lan_isolated() == !online && dm_net_online_enabled() == online, "lan isolation vs online flags match");
+    CHECK(atomic_load(&g_lan_starts) == !online, "LAN discovery start hook runs once in lan mode and not in online mode");
+    uint8_t a[16] = {0}, b[16] = {0}, from[16] = {0}; char data[64]; unsigned n;
+
+    // EventFd is the transport's too, numbered with its sockets
+    int event = h_sk_EventFd(0, 6);
+    CHECK(dm_net_owns(event), "EventFd takes a descriptor of the transport's range");
+
+    // UDP: Horizon's address layout both ways, data and source, and Linux errno numbers
+    int u = bound(2, a), v = bound(2, b);
+    assert(dm_net_owns(u) && dm_net_owns(v));   // the rest indexes fd_sets with them
+    CHECK(u >= DM_NET_FD_BASE && v >= DM_NET_FD_BASE && u != v, "network sockets start at DM_NET_FD_BASE");
+    CHECK(a[0] == 16 && a[1] == 2 && a[4] == 127 && port_of(a), "GetSockName writes {16, AF_INET, port, 127.0.0.1}");
+    CHECK(h_nsk_SendTo(u, "ping", 4, 0, b, 16) == 4, "SendTo another loopback socket");
+    n = sizeof from; memset(data, 0, sizeof data); atomic_store(&g_prep_count, 0);
+    long got = h_sk_RecvFrom(v, data, sizeof data, 0, from, &n);
+    CHECK(got == 4 && !memcmp(data, "ping", 4), "RecvFrom gets the datagram");
+    CHECK(n == 16 && from[0] == 16 && from[1] == 2 && port_of(from) == port_of(a), "RecvFrom reports the sender in Horizon's layout");
+    CHECK(atomic_load(&g_prep_count) >= 1 && atomic_load(&g_prep_addr) == data && atomic_load(&g_prep_len) == sizeof data, "the receive buffer is prepared before the kernel writes it");
+    uint8_t short_from[4]; n = sizeof short_from; h_nsk_SendTo(u, "x", 1, 0, b, 16);
+    CHECK(h_sk_RecvFrom(v, data, sizeof data, 0, short_from, &n) == 1 && n == 16 && short_from[1] == 2, "a short address buffer gets its capacity and the full length");
+    CHECK(h_sk_Recv(v, data, sizeof data, 0x80) == -1 && h_sk_GetLastError() == 11 && dm_sk_errno() == 11, "an empty MSG_DONTWAIT receive is EAGAIN 11 (Horizon's number, not Darwin's 35)");
+    uint8_t bad[16]; address(bad, 0x7f000001, 1); bad[1] = 0;
+    CHECK(h_nsk_SendTo(u, "x", 1, 0, bad, 16) == -1 && h_sk_GetLastError() == 97, "a family other than AF_INET is EAFNOSUPPORT 97");
+    g_game_errno = 0; CHECK(h_nsk_SendTo(u, "x", 1, 0, bad, 16) == -1 && g_game_errno == 97, "a failed call sets the game's own errno too, as Horizon's errno is the C library's");
+    g_game_errno = 0; CHECK(h_sk_Recv(v, data, sizeof data, 0x80) == -1 && g_game_errno == 11, "an empty MSG_DONTWAIT receive leaves EAGAIN in the game's errno (gRPC reads errno itself)");
+    g_game_errno = 115; CHECK(h_sk_GetLastError() == 115 && h_nsk_GetErrno() == 115 && dm_sk_errno() == 115, "GetLastError and GetLastErrno read the game's errno directly");
+    h_nsk_SetErrno(4); CHECK(g_game_errno == 4 && t_skerr == 4 && h_sk_GetLastError() == 4, "SetLastErrno sets both the game's errno and the host copy");
+    // Name resolution through the entry points: numeric literals resolve without DNS in both modes; external DNS & cancel handles stay off in LAN mode
+    void *ai_res = NULL; struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } ai_num = {4, 2, 1, 6};
+    CHECK(h_sk_GetHostEnt21("127.0.0.1") != NULL, "numeric GetHostEntByName resolves in network mode");
+    CHECK(h_sk_GetAddrInfo("127.0.0.1", "8080", &ai_num, &ai_res) == 0 && ai_res, "numeric GetAddrInfo resolves in network mode");
+    h_sk_FreeAddrInfo(ai_res);
+    if (!online) {
+        g_game_errno = 0; CHECK(h_sk_GetHostEnt21("example.invalid") == NULL && g_game_errno == 100, "LAN external name failure sets Linux ENETDOWN 100");
+        g_game_errno = 0; CHECK(h_sk_RequestCancel() == 0 && g_game_errno == 100 && h_sk_Cancel(1) == -1 && g_game_errno == 100, "LAN cancel handles fail with Linux ENETDOWN 100");
+    } else {
+        CHECK(h_sk_GetAddrInfo("example.invalid", NULL, &ai_num, &ai_res) == 8 && !ai_res, "online AI_NUMERICHOST non-numeric fails EAI_NONAME without DNS");
+    }
+    g_game_errno = 0; CHECK(h_sk_ResGet(NULL, 0) == -1 && g_game_errno == 100, "a resolver failure sets the game's errno to Linux ENETDOWN 100");
+    unsigned long empty_ev = 0; g_game_errno = 0;
+    CHECK(h_sk_EventFdRead(event, &empty_ev) == -1 && g_game_errno == 11, "an empty non-blocking EventFd read sets Linux EAGAIN 11 in network mode");
+    uint8_t zero_len[16]; memcpy(zero_len, b, 16); zero_len[0] = 0;
+    CHECK(h_nsk_SendTo(u, "z", 1, 0, zero_len, 16) == 1, "sin_len 0 is accepted, as hand-written game code leaves it");
+    CHECK(h_sk_Recv(v, data, sizeof data, 0) == 1, "and arrives");
+
+    // RecvMsg / SendMsg (gRPC's reads and writes): Horizon's 0x30-byte msghdr, gathered and scattered through one host buffer
+    sk_iovec out_iov[3] = {{NULL, 0}, {(void *)"abc", 3}, {(void *)"defg", 4}}; sk_msghdr out = {b, 16, 0, out_iov, 3, 0, NULL, 0, 0};
+    CHECK(h_nsk_SendMsg(u, &out, 0) == 7, "SendMsg skips empty NULL iovecs and gathers two iovecs into one datagram");
+    char head[3] = {0}, tail[10] = {0}; sk_iovec in_iov[3] = {{NULL, 0}, {head, 3}, {tail, 10}}; uint8_t src[16] = {0}, control[8];
+    sk_msghdr in = {src, sizeof src, 0, in_iov, 3, 0, control, sizeof control, 0x55};
+    CHECK(h_nsk_RecvMsg(v, &in, 0) == 7 && !memcmp(head, "abc", 3) && !memcmp(tail, "defg", 4) && in.namelen == 16 && port_of(src) == port_of(a) && !in.controllen && !in.flags,
+          "RecvMsg skips empty NULL iovecs, scatters it, and reports the sender with no ancillary data");
+    h_nsk_SendTo(u, "truncated", 9, 0, b, 16);
+    char small[4] = {0}; sk_iovec small_iov = {small, 4}; sk_msghdr cut = {NULL, 0, 0, &small_iov, 1, 0, NULL, 0, 0};
+    CHECK(h_nsk_RecvMsg(v, &cut, 0) == 4 && !memcmp(small, "trun", 4) && cut.flags == 0x10, "a datagram longer than the iovecs is cut to them, with MSG_TRUNC");
+    out.control = control; out.controllen = sizeof control; g_game_errno = 0;
+    CHECK(h_nsk_SendMsg(u, &out, 0) == -1 && h_sk_GetLastError() == 95 && g_game_errno == 95, "SendMsg refuses ancillary data and updates the game's errno");
+    out.control = NULL; out.controllen = 0; out.iovlen = -1;
+    CHECK(h_nsk_SendMsg(u, &out, 0) == -1 && h_sk_GetLastError() == 22, "a negative iovec count is EINVAL");
+    out.iovlen = 3; out_iov[2].len = 1ull << 40;
+    CHECK(h_nsk_SendMsg(u, &out, 0) == -1 && h_sk_GetLastError() == 90, "a datagram over the host buffer is EMSGSIZE, before its iovecs are read");
+
+    // Socket options: Horizon's numbers translated, SO_NOSIGPIPE kept on, SO_TYPE / SO_ERROR in Horizon's values, getsockopt output prepared
+    int one = 1, zero = 0, value = -1; unsigned len = sizeof value;
+    CHECK(h_sk_SetSockOpt(u, 0xffff, 0x20, &one, sizeof one) == 0, "SO_BROADCAST (0x20)");
+    CHECK(h_sk_SetSockOpt(u, 0xffff, 0x800, &zero, sizeof zero) == 0, "SO_NOSIGPIPE (Horizon 0x800) is accepted");
+    len = sizeof value; atomic_store(&g_prep_count, 0);
+    CHECK(h_sk_GetSockOpt(u, 0xffff, 0x800, &value, &len) == 0 && value != 0, "SO_NOSIGPIPE stays on after the guest clears it");
+    CHECK(atomic_load(&g_prep_count) == 1 && atomic_load(&g_prep_addr) == &value, "the option output is prepared before getsockopt writes it");
+    len = sizeof value; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x1008, &value, &len) == 0 && value == 2, "SO_TYPE is SOCK_DGRAM 2");
+    len = sizeof value; CHECK(h_sk_GetSockOpt(u, 0xffff, 0x1007, &value, &len) == 0 && value == 0, "SO_ERROR 0");
+    CHECK(h_sk_SetSockOpt(u, 0xffff, 0x9999, &one, sizeof one) == -1 && h_sk_GetLastError() == 92, "an unknown option is ENOPROTOOPT 92");
+    CHECK(h_sk_SetSockOpt(u, 0xffff, 0x1007, &one, sizeof one) == -1 && h_sk_GetLastError() == 92, "SO_ERROR is read-only");
+
+    // SO_RCVTIMEO bounds a blocking receive (u32 milliseconds, then the 16-byte TimeVal)
+    uint32_t timeout = 60; uint64_t t0 = ms_now();
+    CHECK(h_sk_SetSockOpt(v, 0xffff, 0x1006, &timeout, sizeof timeout) == 0, "SO_RCVTIMEO as u32 milliseconds");
+    CHECK(h_sk_Recv(v, data, sizeof data, 0) == -1 && h_sk_GetLastError() == 11 && ms_now() - t0 >= 50, "a timed-out receive is EAGAIN 11 after the timeout");
+    int64_t tv[2] = {0, 0}; len = sizeof tv;
+    CHECK(h_sk_GetSockOpt(v, 0xffff, 0x1006, tv, &len) == 0 && len == 16 && tv[0] == 0 && tv[1] == 60000, "SO_RCVTIMEO reads back as a TimeVal");
+    int64_t none[2] = {0, 0};
+    CHECK(h_sk_SetSockOpt(v, 0xffff, 0x1006, none, sizeof none) == 0, "a zero TimeVal clears the timeout");
+
+    // Fcntl: O_NONBLOCK is Horizon's 0x800
+    CHECK(h_sk_Fcntl(v, 4, 0x802) == 0 && (h_sk_Fcntl(v, 3, 0) & 0x800), "F_SETFL O_RDWR | O_NONBLOCK, F_GETFL reports 0x800");
+    CHECK(h_sk_Recv(v, data, sizeof data, 0) == -1 && h_sk_GetLastError() == 11, "a non-blocking socket's empty receive is EAGAIN");
+    CHECK(h_sk_Fcntl(v, 4, 0) == 0 && !(h_sk_Fcntl(v, 3, 0) & 0x800), "F_SETFL 0 makes it blocking again");
+
+    // Close on another thread ends a blocked receive with EBADF, without waiting for data
+    wait_arg w = {.fd = v}; pthread_t th; atomic_store(&g_wait_entries, 0);
+    pthread_create(&th, NULL, blocked_recv, &w); dm_guest_sleep_ns(50000000);
+    CHECK(h_sk_Close(v) == 0, "Close while another thread receives");
+    pthread_join(th, NULL);
+    CHECK(w.result == -1 && w.error == 9 && w.took < 1000, "the blocked receive ends with EBADF 9 within a slice");
+    CHECK(atomic_load(&g_wait_entries) > 0 && atomic_load(&g_wait_depth) == 0, "the wait released the guest core and balanced it");
+    CHECK(h_sk_Recv(v, data, sizeof data, 0x80) == -1 && h_sk_GetLastError() == 9, "a closed descriptor is EBADF");
+
+    // Poll and Select: network descriptors, POLLNVAL for a closed one, and a set mixing an EventFd with a socket wakes on either
+    v = bound(2, b); assert(dm_net_owns(v)); h_nsk_SendTo(u, "p", 1, 0, b, 16);
+    sk_pollfd p[3] = {{v, 1, 0}, {u, 1, 0}, {event, 1, 0}};
+    CHECK(h_sk_Poll(p, 3, 1000) == 1 && (p[0].revents & 1) && !p[1].revents && !p[2].revents, "Poll: the socket with data is readable, nothing else");
+    CHECK(h_sk_Poll(p, DM_NET_FD_END + 1, 0) == -1 && h_sk_GetLastError() == 22, "Poll rejects a count above DM_NET_FD_END before scanning");
+    uint64_t rs[16] = {0}; rs[v >> 6] |= 1ull << (v & 63); rs[u >> 6] |= 1ull << (u & 63); int64_t stv[2] = {1, 0};
+    CHECK(h_sk_Select(1024, rs, NULL, NULL, stv) == 1 && (rs[v >> 6] >> (v & 63) & 1) && !(rs[u >> 6] >> (u & 63) & 1), "Select: the same answer in an fd_set");
+    h_sk_Recv(v, data, sizeof data, 0);
+    pthread_create(&th, NULL, late_event, (void *)(intptr_t)event); t0 = ms_now();
+    p[0] = (sk_pollfd){v, 1, 0}; p[1] = (sk_pollfd){event, 1, 0};
+    int ready = h_sk_Poll(p, 2, 2000); pthread_join(th, NULL);
+    CHECK(ready == 1 && (p[1].revents & 1) && !p[0].revents && ms_now() - t0 < 1000, "a Poll of a socket and an EventFd wakes for the EventFd");
+    unsigned long counter; h_sk_EventFdRead(event, &counter);
+    memset(rs, 0, sizeof rs); rs[event >> 6] |= 1ull << (event & 63); rs[v >> 6] |= 1ull << (v & 63); stv[0] = 0;
+    h_sk_EventFdWrite(event, 2); h_sk_EventFdWrite(event, 3);
+    CHECK(h_sk_Select(1024, rs, NULL, NULL, stv) == 1 && (rs[event >> 6] >> (event & 63) & 1) && !(rs[v >> 6] >> (v & 63) & 1), "Select sees a written EventFd beside a quiet socket");
+    CHECK(h_sk_EventFdRead(event, &counter) == 0 && counter == 5, "a counter read takes the whole count");
+    CHECK(h_sk_EventFdRead(event, &counter) == -1 && h_sk_GetLastError() == 11, "a never-blocking read of a zero counter is EAGAIN 11");
+    uint64_t eight = 1; CHECK(h_nsk_Write(event, &eight, 8) == 8 && h_nsk_Read(event, &eight, 8) == 8 && eight == 1, "Read and Write move the 8-byte counter");
+    CHECK(h_sk_Send(event, "x", 1, 0) == -1 && h_sk_GetLastError() == 88, "a socket call on an EventFd is ENOTSOCK 88");
+    int sem = h_sk_EventFd(2, 1);
+    CHECK(dm_net_owns(sem) && h_sk_EventFdRead(sem, &counter) == 0 && counter == 1 && h_sk_EventFdRead(sem, &counter) == 0 && counter == 1, "a semaphore EventFd reads one at a time");
+    pthread_create(&th, NULL, late_event, (void *)(intptr_t)sem); t0 = ms_now();
+    CHECK(h_sk_EventFdRead(sem, &counter) == 0 && counter == 1 && ms_now() - t0 < 1000, "a blocking read waits for the write");
+    pthread_join(th, NULL);
+    w = (wait_arg){.fd = sem}; pthread_create(&th, NULL, blocked_event_read, &w); dm_guest_sleep_ns(50000000);
+    CHECK(h_sk_Close(sem) == 0, "Close while another thread reads the EventFd");
+    pthread_join(th, NULL);
+    CHECK(w.result == -1 && w.error == 9 && w.took < 1000, "the blocked read ends with EBADF 9");
+    int dead = h_sk_Socket(2, 2, 0); assert(dm_net_owns(dead)); h_sk_Close(dead);
+    p[0] = (sk_pollfd){dead, 1, 0}; g_game_errno = 115;
+    CHECK(h_sk_Poll(p, 1, 0) == 1 && p[0].revents == 0x20 && g_game_errno == 115, "a closed descriptor polls POLLNVAL without clobbering the game's errno");
+    memset(rs, 0, sizeof rs); rs[dead >> 6] |= 1ull << (dead & 63); int64_t ztv[2] = {0, 0};
+    CHECK(h_sk_Select(1024, rs, NULL, NULL, ztv) == -1 && h_sk_GetLastError() == 9 && (rs[dead >> 6] >> (dead & 63) & 1),
+          "Select on a closed descriptor returns EBADF without clearing the caller's fd_set");
+    t0 = ms_now(); p[0] = (sk_pollfd){v, 1, 0};
+    CHECK(h_sk_Poll(p, 1, -1) == 0 && ms_now() - t0 < 1000, "an endless Poll returns periodically, as the offline service's does");
+
+    // TCP: listen, a blocking connect, accept, data both ways, a peer that closed gives EPIPE 32 instead of a process-ending SIGPIPE
+    uint8_t la[16] = {0}; int l = bound(1, la);
+    CHECK(l >= DM_NET_FD_BASE && h_sk_Listen(l, 4) == 0, "TCP listen");
+    int c = h_sk_Socket(2, 1, 0);
+    CHECK(h_sk_Connect(c, la, 16) == 0, "a blocking connect completes");
+    n = sizeof from; int s = h_sk_Accept(l, from, &n);
+    assert(dm_net_owns(s));   // the urgent-data check indexes an fd_set with this descriptor
+    CHECK(n == 16 && from[1] == 2 && from[4] == 127, "Accept reports the peer in Horizon's layout");
+    len = sizeof value; CHECK(h_sk_GetSockOpt(s, 0xffff, 0x1008, &value, &len) == 0 && value == 1, "SO_TYPE is SOCK_STREAM 1");
+    CHECK(h_sk_SetSockOpt(c, 6, 1, &one, sizeof one) == 0, "TCP_NODELAY at IPPROTO_TCP (6)");
+    CHECK(h_sk_Send(c, "hello", 5, 0) == 5, "TCP send");
+    CHECK(h_sk_Recv(s, data, 5, 0x40) == 5 && !memcmp(data, "hello", 5), "MSG_WAITALL gets the whole message");
+    // Darwin TCP OOB (POLLPRI / Select exception set): urgent byte wakes Poll/Select with POLLPRI; EOF does not
+    CHECK(h_sk_Send(c, "!", 1, 1) == 1, "TCP send MSG_OOB (1)");
+    sk_pollfd oobp = {s, 2, 0};
+    CHECK(h_sk_Poll(&oobp, 1, 1000) == 1 && (oobp.revents & 2), "Poll sees TCP urgent data as POLLPRI (0x2)");
+    uint64_t exs[16] = {0}; exs[s >> 6] |= 1ull << (s & 63);
+    CHECK(h_sk_Select(1024, NULL, NULL, exs, stv) == 1 && (exs[s >> 6] >> (s & 63) & 1), "Select exception set sees TCP urgent data");
+    data[0] = 0;
+    CHECK(h_sk_Recv(s, data, 1, 1) == 1 && data[0] == '!', "Recv MSG_OOB consumes the urgent byte");
+    sk_iovec tcp_iov[2] = {{(void *)"ab", 2}, {(void *)"cd", 2}}; sk_msghdr tcp_out = {NULL, 0, 0, tcp_iov, 2, 0, NULL, 0, 0};
+    char tcp_in[4] = {0}; sk_iovec tcp_in_iov = {tcp_in, 4}; sk_msghdr tcp_msg = {NULL, 0, 0, &tcp_in_iov, 1, 0, NULL, 0, 0};
+    CHECK(h_nsk_SendMsg(c, &tcp_out, 0) == 4 && h_nsk_RecvMsg(s, &tcp_msg, 0x40) == 4 && !memcmp(tcp_in, "abcd", 4) && !tcp_msg.flags, "SendMsg and RecvMsg over TCP");
+    CHECK(h_sk_Send(c, "ok", 2, 0) == 2, "TCP send for RecvFrom address check");
+    uint8_t sentinel[16]; memset(sentinel, 0xaa, sizeof sentinel); n = sizeof sentinel;
+    CHECK(h_sk_RecvFrom(s, data, 2, 0x40, sentinel, &n) == 2 && !memcmp(data, "ok", 2) && n == 0 && sentinel[0] == 0xaa,
+          "TCP RecvFrom reports addrlen 0 and does not copy stack bytes into addr");
+    uint32_t short_to = 40; CHECK(h_sk_SetSockOpt(s, 0xffff, 0x1006, &short_to, sizeof short_to) == 0, "short SO_RCVTIMEO for partial MSG_WAITALL");
+    CHECK(h_sk_Send(c, "ab", 2, 0) == 2, "send 2 bytes before 5-byte MSG_WAITALL");
+    g_game_errno = 115;
+    CHECK(h_sk_Recv(s, data, 5, 0x40) == 2 && !memcmp(data, "ab", 2) && g_game_errno == 115, "a partial MSG_WAITALL receive returns its bytes without clobbering the game's errno");
+    CHECK(h_sk_SetSockOpt(s, 0xffff, 0x1006, none, sizeof none) == 0, "clear SO_RCVTIMEO");
+    n = sizeof from; CHECK(h_sk_GetPeerName(c, from, &n) == 0 && port_of(from) == port_of(la), "GetPeerName");
+    CHECK(h_sk_Close(s) == 0, "the server closes");
+    dm_guest_sleep_ns(20000000);
+    long r1 = h_sk_Send(c, "a", 1, 0); dm_guest_sleep_ns(20000000); long r2 = h_sk_Send(c, "b", 1, 0); int e2 = h_sk_GetLastError();
+    CHECK(r1 == 1 || r1 == -1, "a send after the peer closed returns");
+    CHECK(r2 == -1 && (e2 == 32 || e2 == 104), "the next is EPIPE 32 (or ECONNRESET 104), and the process lives");
+    uint8_t refused[16]; memcpy(refused, la, 16); h_sk_Close(l); h_sk_Close(c);
+    c = h_sk_Socket(2, 1, 0);
+    CHECK(h_sk_Connect(c, refused, 16) == -1 && h_sk_GetLastError() == 111, "a refused connect is ECONNREFUSED 111");
+    h_sk_Close(c);
+    int nb = h_sk_Socket(2, 1 | 0x20000000, 0);
+    CHECK(nb >= DM_NET_FD_BASE && (h_sk_Fcntl(nb, 3, 0) & 0x800), "SOCK_NONBLOCK makes a non-blocking socket");
+    uint8_t na[16] = {0}; address(na, 0x7f000001, 0); n = 16;
+    CHECK(!h_sk_Bind(nb, na, 16) && !h_sk_GetSockName(nb, na, &n) && !h_sk_Listen(nb, 1), "a non-blocking listener");
+    c = h_sk_Socket(2, 1, 0); CHECK(h_sk_Connect(c, na, 16) == 0, "connect to it");
+    sk_pollfd lp = {nb, 1, 0}; h_sk_Poll(&lp, 1, 1000);   // a non-blocking accept waits for the connection to reach the queue
+    n = sizeof from; s = h_sk_Accept(nb, from, &n);
+    CHECK(s >= DM_NET_FD_BASE && (h_sk_Fcntl(s, 3, 0) & 0x800), "the accepted socket inherits O_NONBLOCK, as FreeBSD gives");
+    h_sk_Close(s); h_sk_Close(c);
+    h_sk_Close(nb);
+    CHECK(h_sk_Socket(2, 3, 0) == -1 && h_sk_GetLastError() == 94, "SOCK_RAW is ESOCKTNOSUPPORT 94");
+
+    // Mode-specific checks: LAN isolation + broadcast peer fanout vs unrestricted online mode, and EOF does not trigger POLLPRI
+    int eof_l = bound(1, la), eof_c = h_sk_Socket(2, 1, 0);
+    h_sk_Listen(eof_l, 1); h_sk_Connect(eof_c, la, 16);
+    int eof_s = h_sk_Accept(eof_l, NULL, NULL); h_sk_Close(eof_c);
+    dm_guest_sleep_ns(20000000);
+    sk_pollfd eofp = {eof_s, 1 | 2, 0};
+    CHECK(h_sk_Poll(&eofp, 1, 1000) == 1 && !(eofp.revents & 2), "TCP EOF does not spuriously set POLLPRI on Darwin");
+    h_sk_Close(eof_s); h_sk_Close(eof_l);
+
+    if (!online) {
+        // Off-subnet traffic fails closed with ENETUNREACH 101 in lan mode; IGMP multicast membership is refused
+        uint8_t off[16] = {0}; address(off, 0xc6336401u, 9000);   // 198.51.100.1 (TEST-NET-2)
+        CHECK(h_nsk_SendTo(u, "off", 3, 0, off, 16) == -1 && h_sk_GetLastError() == 101, "lan mode rejects off-subnet UDP send with ENETUNREACH 101");
+        int off_tcp = h_sk_Socket(2, 1, 0);
+        CHECK(h_sk_Connect(off_tcp, off, 16) == -1 && h_sk_GetLastError() == 101, "lan mode rejects off-subnet TCP connect with ENETUNREACH 101");
+        h_sk_Close(off_tcp);
+        uint8_t mreq[8] = {0xe0, 0, 0, 251, 0, 0, 0, 0};
+        CHECK(h_sk_SetSockOpt(u, 0, 12, mreq, sizeof mreq) == -1 && h_sk_GetLastError() == 92, "lan mode refuses IP_ADD_MEMBERSHIP");
+        // SO_DONTROUTE / IP_TTL keep shadow guest state while kernel TTL stays 1 hop
+        int dr = 1, ttl = 32; unsigned optn = sizeof dr;
+        CHECK(h_sk_SetSockOpt(u, 0xffff, 16, &dr, sizeof dr) == 0 && (dr = 0, h_sk_GetSockOpt(u, 0xffff, 16, &dr, &optn) == 0 && dr == 1), "lan mode shadows SO_DONTROUTE");
+        CHECK(h_sk_SetSockOpt(u, 0, 4, &ttl, sizeof ttl) == 0 && (ttl = 0, h_sk_GetSockOpt(u, 0, 4, &ttl, &optn) == 0 && ttl == 32), "lan mode shadows IP_TTL");
+
+        // Broadcast to 255.255.255.255: requires SO_BROADCAST and fans out via peer hook (connected & unconnected)
+        uint8_t bcast[16] = {0}; address(bcast, 0xffffffffu, port_of(b));
+        int no_bc = h_sk_Socket(2, 2, 0);
+        CHECK(h_nsk_SendTo(no_bc, "n", 1, 0, bcast, 16) == -1 && h_sk_GetLastError() == 13, "broadcast without SO_BROADCAST fails with EACCES 13");
+        h_sk_Close(no_bc);
+
+        atomic_store(&g_lan_fanout_loopback, 1);
+        CHECK(h_nsk_SendTo(u, "bc1", 3, 0, bcast, 16) == 3, "unconnected broadcast fans out");
+        n = sizeof from; memset(data, 0, sizeof data);
+        CHECK(h_sk_RecvFrom(v, data, sizeof data, 0, from, &n) == 3 && !memcmp(data, "bc1", 3) && port_of(from) == port_of(a),
+              "fanout delivers datagram to mock peer on its interface");
+        int bc_conn = bound(2, from);
+        CHECK(h_sk_SetSockOpt(bc_conn, 0xffff, 0x20, &one, sizeof one) == 0 && h_sk_Connect(bc_conn, bcast, 16) == 0,
+              "UDP connect to 255.255.255.255 binds a virtual broadcast peer");
+        uint8_t peer_out[16] = {0}; n = sizeof peer_out;
+        CHECK(h_sk_GetPeerName(bc_conn, peer_out, &n) == 0 && !memcmp(peer_out + 4, bcast + 4, 4) && port_of(peer_out) == port_of(b),
+              "GetPeerName reports the virtual broadcast peer");
+        CHECK(h_sk_Send(bc_conn, "bc2", 3, 0) == 3, "connected send fans out to broadcast peers");
+        memset(data, 0, sizeof data);
+        CHECK(h_sk_Recv(v, data, sizeof data, 0) == 3 && !memcmp(data, "bc2", 3), "connected fanout delivers datagram to peer");
+        h_sk_Close(bc_conn);
+        atomic_store(&g_lan_fanout_loopback, 0);
+        dm_net_set_ldn_peers(mock_ldn_peers);
+        CHECK(h_nsk_SendTo(u, "ldn", 3, 0, bcast, 16) == 3, "broadcast fans out to LDN room peers");
+        memset(data, 0, sizeof data);
+        CHECK(h_sk_Recv(v, data, sizeof data, 0) == 3 && !memcmp(data, "ldn", 3), "LDN room peer receives broadcast datagram");
+        dm_net_set_ldn_peers(NULL);
+    } else {
+        // online mode applies IP_TTL directly and skips LAN-specific wifi_ipconfig
+        int ttl = 32, got_ttl = 0; unsigned ttln = sizeof got_ttl;
+        CHECK(h_sk_SetSockOpt(u, 0, 4, &ttl, sizeof ttl) == 0 && h_sk_GetSockOpt(u, 0, 4, &got_ttl, &ttln) == 0 && got_ttl == 32,
+              "online mode sets real kernel IP_TTL");
+    }
+
+    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode
+    h_nifm_Submit();
+    CHECK(!h_nifm_Available(), "unavailable while the request is on hold");
+    CHECK(h_nifm_OnHold(), "the request is on hold at the first query");
+    CHECK(!h_nifm_OnHold(), "and settled at the next");
+    uint32_t ip = 0, mask = 0, gw = 1, dns0 = 2, dns1 = 3, want = 0, want_mask = 0; int have = !dm_net_ipconfig(&want, &want_mask);
+    if (!online) CHECK(have && want == htonl(0xc0a8010au) && want_mask == htonl(0xffffff00u) && atomic_load(&g_lan_wifi_calls) > 0,
+                       "lan mode nifm prefers the registered wifi_ipconfig hook");
+    else CHECK(atomic_load(&g_lan_wifi_calls) == 0, "online mode skips lan discovery wifi_ipconfig hook");
+    CHECK(h_nifm_Available() == have, "available exactly when the host has an interface");
+    CHECK((h_nifm_GetIp(&ip) == RES_OK) == have && ip == want, "GetCurrentPrimaryIpAddress is that interface's address");
+    CHECK((dm_nifm_config(&ip, &mask, &gw, &dns0, &dns1) == RES_OK) == have && ip == want && mask == want_mask && !gw && !dns0 && !dns1,
+          "dm_nifm_config fills address and mask and clears gateway/DNS");
+    h_nifm_Cancel();
+    CHECK(!h_nifm_Available(), "a cancelled request is unavailable");
+    dm_nifm_set_local_mode(1);
+    CHECK(h_nifm_Available() == have, "SetLocalNetworkMode(true) makes nifm available in network mode");
+    dm_nifm_set_local_mode(0);
+    CHECK(!h_nifm_Available(), "SetLocalNetworkMode(false) clears local network availability");
+    dm_nifm_submit_wait();
+    CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "SubmitNetworkRequestAndWait settles before returning");
+    h_nifm_Cancel();
+
+    h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
+    CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");
+    printf("t_net%s: %d checks, %d failed\n", online ? " (--online)" : "", checks, failed);
+    return failed != 0;
 }

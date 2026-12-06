@@ -302,31 +302,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public int Delta => OrigOffset - Group.MinOff;
         }
 
+        public static bool HasGlobalWrites(ControlFlowGraph[] graphs)
+        {
+            return graphs.SelectMany(graph => graph.Blocks).SelectMany(block => block.Operations).Any(node =>
+                node is Operation operation && IsGlobalMemory(operation.StorageKind) &&
+                (operation.Inst == Instruction.Store || operation.Inst.IsAtomic()));
+        }
+
         public static void RunPass(
             HelperFunctionManager hfm,
             BasicBlock[] blocks,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TargetLanguage targetLanguage,
-            bool ampere)
+            bool ampere,
+            bool hasGlobalWrite)
         {
-            bool hasGlobalWrite = false;
-            foreach (BasicBlock block in blocks)
-            {
-                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
-                {
-                    if (node.Value is Operation op && IsGlobalMemory(op.StorageKind) && (op.Inst == Instruction.Store || op.Inst.IsAtomic()))
-                    {
-                        hasGlobalWrite = true;
-                        break;
-                    }
-                }
-                if (hasGlobalWrite)
-                {
-                    break;
-                }
-            }
-
             GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0);
 
             // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.
@@ -354,7 +345,13 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
             }
 
-            BuildRawCoalesceGroups(gtsContext, blocks);
+            // Apple's M1/M2 (G13/G14) mesh backend miscompiles coalesced raw loads (dmsh_raw_base) even with the 1-entry cache
+            // and optnone (#3524: Ocarina of Time f85bb2e8d78b864c flat distant trees), while compute/graphics stages stay clean.
+            // Skip raw load coalescing on native Ampere task/mesh stages (QueryAmpereStageMemory() != null).
+            if (gpuAccessor.QueryAmpereStageMemory() == null)
+            {
+                BuildRawCoalesceGroups(gtsContext, blocks);
+            }
             gtsContext.TwoEntryRawCache = CountRawLookupSites(gtsContext, blocks) >= 2;
 
             foreach (BasicBlock block in blocks)
@@ -815,7 +812,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             HashSet<PhiNode> visited = [];
             List<uint> targetCbs = [];
             raw = false;
-            bool untraced = false;   // nxnative: a source of the address traced to no storage buffer (below)
+            bool untraced = false;   // nxnative: at least one source needs a raw pool lookup
+
+            void AddTarget(SearchResult result)
+            {
+                // A plain pointer in a game's uniform buffer has no size word by contract. Using the next
+                // word as its size can make this range claim an address from a different buffer.
+                if (!result.Handle && !IsAddressCb(result.SbCbSlot))
+                {
+                    untraced = true;
+                    return;
+                }
+
+                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
+                if (!targetCbs.Contains(targetCb))
+                {
+                    targetCbs.Add(targetCb);
+                }
+            }
 
             Operand globalAddress = operation.GetSource(0);
 
@@ -844,7 +858,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (result.Found)
                 {
-                    targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle));
+                    AddTarget(result);
                 }
             }
 
@@ -859,12 +873,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (result.Found)
                     {
-                        uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
-
-                        if (!targetCbs.Contains(targetCb))
-                        {
-                            targetCbs.Add(targetCb);
-                        }
+                        AddTarget(result);
                     }
                     else if (phiSource.AsgOp is PhiNode phi2)
                     {
@@ -1142,8 +1151,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
+            // Allocate Slot B (cache2) before Slot A (cache) so SPIR-V / MSL declares Slot B's locals first.
+            // LLVM SROA promotes locals in declaration order, placing Slot B PHIs ahead of Slot A PHIs so the cold-miss
+            // FIFO shift (Slot B = old Slot A; Slot A = new) has no write-before-read parallel-copy hazard in Apple's
+            // G13/G14 backend (#3524: Ocarina of Time ac2f3feb11427426 / 4c7d6be5a7717c8d) and emits fewer copy moves on M1-M6.
             int[] cache2 = gtsContext.TwoEntryRawCache ? resourceManager.GetRawCacheMemory2(gtsContext.HasGlobalWrite) : null;
+            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
             Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);
             Operand baseHi = context.Load(StorageKind.LocalMemory, cache[1]);
             Operand span = context.Load(StorageKind.LocalMemory, cache[2]);
@@ -2075,8 +2088,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
             }
 
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
+            // Allocate Slot B before Slot A (see TryGenerateRawStorageOp).
             int[] cache2 = gtsContext.TwoEntryRawCache ? resourceManager.GetRawCacheMemory2(gtsContext.HasGlobalWrite) : null;
+            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
             int[] baseMem = resourceManager.GetRawBaseMemory();
 
             Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);

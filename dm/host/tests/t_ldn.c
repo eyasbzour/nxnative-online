@@ -1,270 +1,400 @@
-// Original protocol and service tests. The peer fixture uses loopback only;
-// no broadcast, installed game, Switch, or external network is contacted.
-#include "../hle_ldn.h"
-#include <arpa/inet.h>
-#ifdef DM_LDN_NET_TEST
-#include "../net_socket.h"
-void dm_guest_host_wait_begin(void) {}
-void dm_guest_host_wait_end(void) {}
-typedef struct { uint8_t len, family; uint16_t port; uint32_t ip; uint8_t reserved[8]; } guest_address;
-static guest_address guest_addr(uint32_t ip, unsigned port) { return (guest_address){16,2,htons(port),ip,{0}}; }
-#endif
-#include <arpa/inet.h>
-#include <assert.h>
-#include <errno.h>
+// nn::ldn over DM_NETWORK=lan (hle_ldn.c): offline cut verification, ldn_mitm wire codec / malformed-input bounds,
+// and full loopback AP + multi-station lifecycle (Scan + ScanFilter, Connect + SyncNetwork, NodeLatestUpdate,
+// SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
+#include "../hle_ldn.c"
+#include <mach-o/getsect.h>
 #include <net/if.h>
-#include <poll.h>
-#include <pthread.h>
-#include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
-static unsigned checks;
-#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } } while (0)
-static void pause_ms(unsigned ms) { usleep(ms * 1000); }
-static dm_ldn_network_config config(void) { dm_ldn_network_config n = {0}; n.intent.local_id = 0x12345678; n.intent.scene = 17; n.max_nodes = 8; n.version = 5; return n; }
-static dm_ldn_user user(const char *name) { dm_ldn_user u = {0}; snprintf(u.name, sizeof u.name, "%s", name); return u; }
-static dm_ldn_security_config security(void) { dm_ldn_security_config s = {.mode = 1, .size = 16}; memset(s.passphrase, 42, 16); return s; }
-static dm_ldn_network example(void) {
-    dm_ldn_network n = {0}; n.id.intent = config().intent; memset(n.id.session, 7, 16); n.common.ssid.len = 3; memcpy(n.common.ssid.text, "abc", 4); n.common.type = 2; n.common.channel = 6; n.max_nodes = 8; n.node_count = 1;
-    n.nodes[0].ip = 0x7f000001; n.nodes[0].mac[0] = 2; n.nodes[0].mac[5] = 1; n.nodes[0].connected = 1; n.nodes[0].version = 5; strcpy(n.nodes[0].name, "host"); return n;
+__thread _Atomic int dm_host_work;
+static _Atomic int g_wait_depth;
+static dm_net_mode_t g_test_mode = DM_NET_OFF;
+static int g_unexpected;
+static _Atomic int g_ap_signals, g_sta1_signals, g_sta2_signals;
+static uint8_t g_ev_ap[0x40], g_ev_sta1[0x40], g_ev_sta2[0x40];
+
+void dm_thread_native_wait(int entering) {
+    if (entering) atomic_fetch_add(&g_wait_depth, 1);
+    else atomic_fetch_sub(&g_wait_depth, 1);
 }
-static unsigned free_port(int type) { int fd = socket(AF_INET, type, 0); CHECK(fd >= 0); struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); CHECK(!bind(fd, (struct sockaddr *)&a, sizeof a)); socklen_t len = sizeof a; CHECK(!getsockname(fd, (struct sockaddr *)&a, &len)); unsigned p = ntohs(a.sin_port); close(fd); return p; }
-static dm_ldn_transport transport(unsigned port, unsigned host, int identity) { dm_ldn_transport t = {.address=htonl(INADDR_LOOPBACK), .mask=htonl(0xff000000), .discovery=htonl(INADDR_LOOPBACK), .bind_address=htonl(INADDR_LOOPBACK), .port=port, .discovery_port=host, .scan_ms=150, .connect_ms=1000}; t.mac[0] = 2; t.mac[5] = identity; return t; }
-static int wait_nodes(dm_ldn_context *c, int count, dm_ldn_network *out) { for (int i = 0; i < 200; ++i) { if (!dm_ldn_get_network(c, out, NULL, 0) && out->node_count == count) return 1; pause_ms(5); } return 0; }
-static void protocol(void) {
-    uint8_t packet[2048], changed[2048]; dm_ldn_network n = example(), out; unsigned type;
-    CHECK(dm_ldn_network_valid(&n)); CHECK(dm_ldn_packet_encode(packet, sizeof packet, 0, NULL, 0, 0) == 12);
-    CHECK(!memcmp(packet, "\0\x14\x45\x11\0\0\0\0\0\0\0\0", 12)); CHECK(dm_ldn_packet_decode(packet, 12, &type, NULL, 0) == 0 && type == 0);
-    for (unsigned p = 1; p <= 3; ++p) for (int compressed = 0; compressed <= 1; ++compressed) {
-        const void *data = p == 2 ? (void *)&n.nodes[0] : (void *)&n; unsigned size = p == 2 ? 64 : 1152;
-        int bytes = dm_ldn_packet_encode(packet, sizeof packet, p, data, size, compressed); CHECK(bytes > 12); CHECK(dm_ldn_packet_size(packet) == bytes);
-        CHECK(dm_ldn_packet_decode(packet, bytes, &type, &out, sizeof out) == (int)size && type == p); CHECK(!memcmp(&out, data, size));
-        for (int i = 0; i < bytes; ++i) CHECK(dm_ldn_packet_decode(packet, i, &type, &out, sizeof out) < 0);
-        memcpy(changed, packet, bytes); changed[0] ^= 1; CHECK(dm_ldn_packet_decode(changed, bytes, &type, &out, sizeof out) < 0);
-        memcpy(changed, packet, bytes); changed[4] = 4; CHECK(dm_ldn_packet_decode(changed, bytes, &type, &out, sizeof out) < 0);
-        memcpy(changed, packet, bytes); changed[5] = 2; CHECK(dm_ldn_packet_decode(changed, bytes, &type, &out, sizeof out) < 0);
-        memcpy(changed, packet, bytes); changed[10] = 1; CHECK(dm_ldn_packet_decode(changed, bytes, &type, &out, sizeof out) < 0);
-        CHECK(dm_ldn_packet_decode(packet, bytes, &type, &out, size - 1) < 0);
+dm_net_mode_t dm_net_mode(void) { return g_test_mode; }
+int dm_net_enabled(void) { return g_test_mode != DM_NET_OFF; }
+int dm_net_ipconfig(uint32_t *address, uint32_t *mask) {
+    if (g_test_mode == DM_NET_OFF) { g_unexpected++; return -1; }
+    if (address) *address = htonl(0xc0a8010au);
+    if (mask) *mask = htonl(0xffffff00u);
+    return 0;
+}
+unsigned dm_net_lan_peer_interface(uint32_t addr) { return (ntohl(addr) >> 24) == 127 ? 1 : 0; }
+size_t dm_net_lan_peer_addresses(uint32_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+void dm_net_set_ldn_peers(dm_ldn_peers_fn fn) { (void)fn; }
+void hle_bind_system_event(void *ev, int autoclear) { (void)ev; (void)autoclear; }
+void hle_signal_system_event(void *ev) {
+    if (ev == g_ev_ap) atomic_fetch_add(&g_ap_signals, 1);
+    else if (ev == g_ev_sta1) atomic_fetch_add(&g_sta1_signals, 1);
+    else if (ev == g_ev_sta2) atomic_fetch_add(&g_sta2_signals, 1);
+}
+
+extern const struct mach_header_64 _mh_execute_header;
+static int checks, fails;
+#define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)
+
+static void *hook(const char *name) {
+    unsigned long bytes = 0;
+    const hle_force_ent *e = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    void *fn = NULL;
+    unsigned count = 0;
+    for (size_t i = 0; e && i < bytes / sizeof *e; i++) {
+        if (strcmp(e[i].name, name)) continue;
+        count++; fn = e[i].fn;
+        CHECK(e[i].why && e[i].why[0], "takeover has a reason");
     }
-    // Exactly one zero run of 64 bytes is a valid compressed NodeInfo payload.
-    memset(packet, 0, sizeof packet); packet[1]=0x14; packet[2]=0x45; packet[3]=0x11; packet[4]=2; packet[5]=1; packet[6]=2; packet[8]=64; packet[13]=63;
-    CHECK(dm_ldn_packet_decode(packet, 14, &type, &out, sizeof out) == 64);
-    dm_ldn_node zeros = {0}; CHECK(dm_ldn_packet_encode(changed, sizeof changed, 2, &zeros, sizeof zeros, 1) == 14); CHECK(!memcmp(changed,packet,14));
-    packet[13] = 64; CHECK(dm_ldn_packet_decode(packet, 14, &type, &out, sizeof out) < 0); packet[13] = 62; CHECK(dm_ldn_packet_decode(packet, 14, &type, &out, sizeof out) < 0);
-    packet[6] = 1; CHECK(dm_ldn_packet_decode(packet, 13, &type, &out, sizeof out) < 0);
-    CHECK(dm_ldn_packet_encode(packet, sizeof packet, 2, &n, 1152, 0) < 0); CHECK(dm_ldn_packet_encode(packet, 12, 1, &n, sizeof n, 0) < 0);
-    dm_ldn_filter f = {0}; CHECK(dm_ldn_filter_match(&n, &f, 0)); CHECK(!dm_ldn_filter_match(&n, &f, 1)); f.flags = 1; CHECK(!dm_ldn_filter_match(&n, &f, 0)); f.id.intent.local_id = n.id.intent.local_id; CHECK(dm_ldn_filter_match(&n, &f, 0));
-    f.flags = 2; CHECK(!dm_ldn_filter_match(&n, &f, 0)); memcpy(f.id.session, n.id.session, 16); CHECK(dm_ldn_filter_match(&n, &f, 0));
-    f.flags = 16; f.ssid = n.common.ssid; CHECK(dm_ldn_filter_match(&n, &f, 0)); f.ssid.text[0] = 'z'; CHECK(!dm_ldn_filter_match(&n, &f, 0));
-    f.flags = 4; f.type = 3; f.ssid.len = 255; CHECK(dm_ldn_filter_match(&n,&f,0)); f.type = 1; CHECK(!dm_ldn_filter_match(&n,&f,0));
-    f.flags = 64; CHECK(!dm_ldn_filter_match(&n, &f, 0)); n.node_count = 2; CHECK(!dm_ldn_network_valid(&n)); n = example(); n.advertise_size = 385; CHECK(!dm_ldn_network_valid(&n));
-    n = example(); n.id.intent.local_id = -1; f = (dm_ldn_filter){.flags=1}; f.id.intent.local_id = -1; CHECK(dm_ldn_filter_match(&n,&f,0));
-    // ldn_mitm deliberately preserves the caller's -1 communication ID. The
-    // Switch module compares this exact wire value, rather than NACP identity.
-    int encoded=dm_ldn_packet_encode(packet,sizeof packet,1,&n,sizeof n,1); CHECK(encoded>0); CHECK(dm_ldn_packet_decode(packet,encoded,&type,&out,sizeof out)==sizeof out && out.id.intent.local_id==-1);
-    // Malformed headers/runs and arbitrary bytes remain bounded under ASan.
-    uint32_t rng=0x12345678; for (int i=0;i<12000;++i) { memcpy(changed,packet,encoded); rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; changed[rng%(unsigned)encoded]^=(uint8_t)(rng>>16); int result=dm_ldn_packet_decode(changed,encoded,&type,&out,sizeof out); CHECK(result<0 || result==sizeof out); }
+    CHECK(count == 1 && fn, name);
+    return count == 1 ? fn : NULL;
 }
-static int raw_connect(unsigned port) { int fd = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(port); CHECK(fd >= 0 && !connect(fd, (struct sockaddr *)&a, sizeof a)); return fd; }
-static int raw_read_frame(int fd, dm_ldn_network *out) {
-    uint8_t packet[2048]; size_t have = 0; int total = 12;
-    while (have < (size_t)total) { struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 2000) <= 0) return -1; ssize_t n = recv(fd, packet + have, total - have, 0); if (n <= 0) return -1; have += n; if (have >= 12) { total = dm_ldn_packet_size(packet); if (total < 0) return -1; } }
-    unsigned type; return dm_ldn_packet_decode(packet, have, &type, out, sizeof *out) == sizeof *out && type == 3 ? 0 : -1;
+
+static void init_loopback_ctx(ldn_ctx *ctx, uint16_t port, uint32_t ip_h) {
+    memset(ctx, 0, sizeof *ctx);
+    pthread_mutex_init(&ctx->mu, NULL);
+    pthread_cond_init(&ctx->cond, NULL);
+    ctx->ap_wake[0] = ctx->ap_wake[1] = -1;
+    ctx->sta_wake[0] = ctx->sta_wake[1] = -1;
+    ctx->sta_fd = -1;
+    ctx->test_loopback = 1;
+    ctx->test_port = port;
+    ctx->test_local_ip_n = htonl(ip_h);
+    ctx->test_mask_n = htonl(0xff000000u);
+    ctx->test_scan_ip_n = htonl(INADDR_LOOPBACK);
+    ctx->test_scan_ms = 120;
 }
-static void local(void) {
-    unsigned port = free_port(SOCK_STREAM); dm_ldn_transport t = transport(port, port, 1); dm_ldn_context *host = dm_ldn_start(&t, NULL, NULL); CHECK(host);
-    CHECK(dm_ldn_state(host) == 1); CHECK(dm_ldn_open(host, 1) == 0); CHECK(dm_ldn_open(host, 0) != 0);
-    dm_ldn_network_config cfg = config(); dm_ldn_security_config sec = security(); dm_ldn_user u = user("host");
-    CHECK(!dm_ldn_advertise(host, "initial", 7)); CHECK(!dm_ldn_create(host, &cfg, &sec, &u, NULL, 0, NULL)); CHECK(dm_ldn_state(host) == 3);
-    dm_ldn_network n; dm_ldn_update updates[8]; CHECK(!dm_ldn_get_network(host, &n, updates, 8)); CHECK(updates[0].change == 1); CHECK(n.advertise_size == 7 && !memcmp(n.advertise, "initial", 7));
-    CHECK(!dm_ldn_get_network(host, &n, updates, 8)); CHECK(updates[0].change == 0);
-    // Split every byte of a compressed Connect frame across writes. A complete
-    // Sync follows only once the complete, valid peer announcement is received.
-    int fd = raw_connect(port); dm_ldn_node node = n.nodes[0]; strcpy(node.name, "raw peer"); node.mac[5] = 9;
-    uint8_t packet[2048]; int bytes = dm_ldn_packet_encode(packet, sizeof packet, 2, &node, sizeof node, 1);
-    for (int i = 0; i < bytes; ++i) CHECK(send(fd, packet+i, 1, 0) == 1);
-    CHECK(!raw_read_frame(fd, &n)); CHECK(n.node_count == 2 && n.nodes[1].id == 1); CHECK(!dm_ldn_get_network(host, &n, updates, 8)); CHECK(updates[1].change == 1);
-    CHECK(!dm_ldn_advertise(host, "actual bytes", 12)); CHECK(!raw_read_frame(fd, &n)); CHECK(n.advertise_size == 12 && !memcmp(n.advertise, "actual bytes", 12));
-    close(fd); CHECK(wait_nodes(host, 1, &n)); CHECK(!dm_ldn_get_network(host, &n, updates, 8)); CHECK(updates[1].change == 2);
-    // Invalid TCP header / truncated connection must never publish a node.
-    fd = raw_connect(port); memset(packet, 0xff, 12); CHECK(send(fd, packet, 12, 0) == 12); struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 2000) > 0); CHECK(recv(fd, packet, 1, 0) <= 0); close(fd); CHECK(wait_nodes(host, 1, &n));
-    fd = raw_connect(port); bytes = dm_ldn_packet_encode(packet, sizeof packet, 2, &node, sizeof node, 1); CHECK(send(fd, packet, bytes-1, 0) == bytes-1); close(fd); pause_ms(20); CHECK(wait_nodes(host, 1, &n));
-    CHECK(dm_ldn_advertise(host, NULL, 1) != 0); CHECK(dm_ldn_advertise(host, packet, 385) != 0); CHECK(dm_ldn_policy(host, 4) != 0);
-    CHECK(!dm_ldn_policy(host, 1)); fd = raw_connect(port); p = (struct pollfd){fd,POLLIN,0}; CHECK(poll(&p,1,2000)>0); CHECK(recv(fd,packet,1,0)<=0); close(fd);
-    unsigned station_port=free_port(SOCK_DGRAM); dm_ldn_transport st=transport(station_port,port,2); dm_ldn_context *station=dm_ldn_start(&st,NULL,NULL); CHECK(station); CHECK(!dm_ldn_open(station,0));
-    dm_ldn_filter f={.flags=1}; f.id.intent.local_id=123; dm_ldn_network rooms[24]; int count; CHECK(!dm_ldn_scan(station,rooms,&count,24,&f,0) && count==0); f.flags=0; CHECK(!dm_ldn_scan(station,rooms,&count,24,&f,0) && count==1);
-    dm_ldn_user su=user("policy station"); CHECK(dm_ldn_connect(station,rooms,&sec,&su,5,0)!=0); CHECK(dm_ldn_state(station)==4);
-    CHECK(!dm_ldn_policy(host,2)); CHECK(!dm_ldn_filter_add(host,st.mac)); CHECK(dm_ldn_connect(station,rooms,&sec,&su,5,0)!=0); CHECK(!dm_ldn_filter_clear(host));
-    CHECK(!dm_ldn_connect(station,rooms,&sec,&su,5,0)); CHECK(wait_nodes(host,2,&n)); CHECK(!dm_ldn_reject(host,n.nodes[1].ip));
-    int lost=0; for(int i=0;i<200;++i) { if(dm_ldn_state(station)==4) {lost=1;break;} pause_ms(5); } CHECK(lost); CHECK(wait_nodes(host,1,&n));
-    CHECK(!dm_ldn_policy(host,3)); CHECK(dm_ldn_connect(station,rooms,&sec,&su,5,0)!=0); CHECK(!dm_ldn_filter_add(host,st.mac)); CHECK(!dm_ldn_connect(station,rooms,&sec,&su,5,0));
-    CHECK(!dm_ldn_disconnect(host, 1)); CHECK(dm_ldn_state(host) == 2 && dm_ldn_reason(host) == 3); CHECK(!dm_ldn_close(host, 1)); CHECK(dm_ldn_state(host) == 1);
-    dm_ldn_stop(station); dm_ldn_stop(host);
+
+static void destroy_ctx(ldn_ctx *ctx) {
+    ldn_fini(ctx);
+    pthread_mutex_destroy(&ctx->mu);
+    pthread_cond_destroy(&ctx->cond);
 }
-// Three players in one room: the host hands each member the whole roster, so every joiner knows the others, and one leaving reaches the rest. The first
-// joiner publishes its room as the service does, and a game broadcast from it goes to the two others (a recording sender sees them; the loopback
-// players share 127.0.0.1 and differ by MAC, as in local() above).
-#if defined(DM_LDN_NET_TEST) && defined(DM_NET_TEST)
-static _Atomic unsigned room_sends;
-static uint32_t room_last;
-static long room_record(int fd,const void *bytes,size_t size,int flags,uint32_t ip,uint16_t port) { (void)fd;(void)bytes;(void)flags;(void)port; atomic_fetch_add(&room_sends,1); room_last=ip; return (long)size; }
-static unsigned room_broadcast(void) {
-    int guest = dm_net_socket(2, 2, 0); CHECK(guest >= 0); guest_address everyone = guest_addr(htonl(UINT32_MAX), 49152);
-    atomic_store(&room_sends, 0); CHECK(dm_net_send(guest, "hello", 5, 0, &everyone, sizeof everyone) == 5); CHECK(!dm_net_close(guest));
-    return atomic_load(&room_sends);
-}
-#endif
-static int roster(dm_ldn_context *c, unsigned want) {
-    for (int t = 0; t < 200; ++t) {
-        dm_ldn_network n; unsigned macs = 0;
-        if (!dm_ldn_get_network(c, &n, NULL, 0)) for (int i = 0; i < 8; ++i) if (n.nodes[i].connected) macs |= 1u << n.nodes[i].mac[5];
-        if (macs == want) return 1;
-        pause_ms(5);
+
+static int wait_for_nodes(ldn_ctx *ctx, uint8_t want_nodes) {
+    for (int i = 0; i < 100; i++) {
+        ldn_netinfo ni;
+        if (ldn_get_netinfo(ctx, &ni, NULL, 0) == RES_OK && ni.ldn.node_count == want_nodes) return 1;
+        usleep(10000);
     }
     return 0;
 }
-static void three_players(void) {
-    unsigned port = free_port(SOCK_STREAM); dm_ldn_transport ht = transport(port, port, 1); dm_ldn_context *host = dm_ldn_start(&ht, NULL, NULL); CHECK(host);
-    dm_ldn_network_config cfg = config(); dm_ldn_security_config sec = security(); dm_ldn_user hu = user("host");
-    CHECK(!dm_ldn_open(host, 1)); CHECK(!dm_ldn_create(host, &cfg, &sec, &hu, NULL, 0, NULL));
-    dm_ldn_context *station[2];
-    for (int i = 0; i < 2; ++i) {
-        dm_ldn_transport st = transport(free_port(SOCK_DGRAM), port, 2 + i); st.publish_members = i == 0; station[i] = dm_ldn_start(&st, NULL, NULL); CHECK(station[i]); CHECK(!dm_ldn_open(station[i], 0));
-        dm_ldn_filter f = {0}; dm_ldn_network rooms[24]; int count; CHECK(!dm_ldn_scan(station[i], rooms, &count, 24, &f, 0) && count == 1);
-        dm_ldn_user su = user(i ? "second" : "first"); CHECK(!dm_ldn_connect(station[i], rooms, &sec, &su, 5, 0));
+
+static int wait_for_state(ldn_ctx *ctx, int want_state) {
+    for (int i = 0; i < 100; i++) {
+        if (ldn_get_state(ctx) == want_state) return 1;
+        usleep(10000);
     }
-    const unsigned all = 1u << 1 | 1u << 2 | 1u << 3;
-    CHECK(roster(host, all)); CHECK(roster(station[0], all)); CHECK(roster(station[1], all));
-#if defined(DM_LDN_NET_TEST) && defined(DM_NET_TEST)
-    dm_net_set_multicast_allowed(0); dm_net_test_set_discovery_sender(room_record);
-    CHECK(room_broadcast() == 2 && room_last == htonl(INADDR_LOOPBACK));
-    CHECK(!dm_ldn_disconnect(station[1], 0)); CHECK(roster(host, all & ~(1u << 3))); CHECK(roster(station[0], all & ~(1u << 3)));
-    CHECK(room_broadcast() == 1);
-    // Out of the room the broadcast is discovery again, here to the address a joiner enters
-    CHECK(!dm_ldn_disconnect(station[0], 0)); setenv("DM_NET_DISCOVERY_PEER", "127.0.0.9", 1);
-    CHECK(room_broadcast() == 1 && room_last == htonl(0x7f000009)); unsetenv("DM_NET_DISCOVERY_PEER");
-    dm_net_test_set_discovery_sender(NULL); dm_net_set_multicast_allowed(1);
-#else
-    CHECK(!dm_ldn_disconnect(station[1], 0)); CHECK(roster(host, all & ~(1u << 3))); CHECK(roster(station[0], all & ~(1u << 3)));
-#endif
-    dm_ldn_stop(station[0]); dm_ldn_stop(station[1]); dm_ldn_stop(host);
-    // Members are the connected nodes other than this device, in slot order
-    dm_ldn_network n = example(); uint32_t out[8];
-    n.nodes[0].ip = 0x0a000001; n.nodes[2] = n.nodes[0]; n.nodes[2].ip = 0x0a000003; n.nodes[2].mac[5] = 3;
-    n.nodes[5] = n.nodes[0]; n.nodes[5].ip = 0x0a000006; n.nodes[5].mac[5] = 6; n.nodes[3].ip = 0x0a000004;   // slot 3 holds an address but no member
-    CHECK(dm_ldn_members(&n, n.nodes[2].mac, out) == 2 && out[0] == htonl(0x0a000001) && out[1] == htonl(0x0a000006));
-    const uint8_t stranger[6] = {2, 0, 0, 0, 0, 9}; CHECK(dm_ldn_members(&n, stranger, out) == 3);
-    dm_ldn_network empty = {0}; CHECK(!dm_ldn_members(&empty, stranger, out));
+    return 0;
 }
-static void peer_fixture(void) {
-    // Fork before creating either worker. Child and parent then own completely
-    // separate contexts, descriptors, locks and address-space snapshots.
-    int command[2], result[2]; CHECK(!pipe(command) && !pipe(result)); unsigned hp = free_port(SOCK_STREAM), sp = free_port(SOCK_DGRAM);
-    pid_t child = fork(); CHECK(child >= 0);
-    if (!child) {
-        close(command[1]); close(result[0]); dm_ldn_transport t = transport(hp,hp,1); dm_ldn_context *c = dm_ldn_start(&t,NULL,NULL); CHECK(c); CHECK(!dm_ldn_open(c,1)); dm_ldn_network_config cfg=config(); dm_ldn_security_config sec=security(); dm_ldn_user u=user("process host"); CHECK(!dm_ldn_create(c,&cfg,&sec,&u,NULL,0,NULL));
-        CHECK(write(result[1],"R",1)==1); char b;
-        while (read(command[0],&b,1)==1) {
-            dm_ldn_network n;
-            if (b=='J') { CHECK(wait_nodes(c,2,&n)); CHECK(!strcmp(n.nodes[1].name,"process station")); CHECK(write(result[1],"J",1)==1); }
-            if (b=='A') { CHECK(!dm_ldn_advertise(c,"cross process",13)); CHECK(write(result[1],"A",1)==1); }
-#ifdef DM_LDN_NET_TEST
-            if (b=='B') {
-                int data=dm_net_socket(2,2,0); CHECK(data>=0); guest_address a=guest_addr(htonl(INADDR_LOOPBACK),0); CHECK(!dm_net_bind(data,&a,sizeof a)); unsigned size=sizeof a; CHECK(!dm_net_name(data,&a,&size,0)); CHECK(write(result[1],&a.port,2)==2);
-                dm_net_pollfd ready={data,1,0}; CHECK(dm_net_poll(&ready,1,2000)==1); char payload[32]; guest_address from; size=sizeof from;
-                CHECK(dm_net_recv(data,payload,sizeof payload,0,&from,&size)==18 && !memcmp(payload,"guest game request",18)); CHECK(dm_net_send(data,"guest game reply",16,0,&from,size)==16); CHECK(!dm_net_close(data)); CHECK(write(result[1],"B",1)==1);
-            }
-#endif
-            if (b=='D') { CHECK(wait_nodes(c,1,&n)); CHECK(write(result[1],"D",1)==1); }
-            if (b=='X') break;
-        }
-        dm_ldn_stop(c); close(command[0]); close(result[1]); _exit(0);
+
+static int wait_for_adv(ldn_ctx *ctx, const void *want, size_t n) {
+    for (int i = 0; i < 100; i++) {
+        ldn_netinfo ni;
+        if (ldn_get_netinfo(ctx, &ni, NULL, 0) == RES_OK && ni.ldn.adv_size == n && !memcmp(ni.ldn.adv, want, n)) return 1;
+        usleep(10000);
     }
-    close(command[0]);close(result[1]); char b; CHECK(read(result[0],&b,1)==1 && b=='R'); dm_ldn_transport t=transport(sp,hp,2); dm_ldn_context *c=dm_ldn_start(&t,NULL,NULL); CHECK(c); CHECK(!dm_ldn_open(c,0));
-    dm_ldn_filter f={.flags=33}; f.id.intent=config().intent; dm_ldn_network rooms[24], n; int count; CHECK(!dm_ldn_scan(c,rooms,&count,24,&f,0)); CHECK(count==1 && !strcmp(rooms[0].nodes[0].name,"process host"));
-    dm_ldn_security_config sec=security(); dm_ldn_user u=user("process station"); CHECK(dm_ldn_connect(c,&rooms[0],&sec,&u,4,0)!=0); CHECK(dm_ldn_state(c)==4);
-    CHECK(!dm_ldn_connect(c,&rooms[0],&sec,&u,5,0)); CHECK(dm_ldn_state(c)==5); CHECK(!dm_ldn_get_network(c,&n,NULL,0) && n.node_count==2);
-    CHECK(write(command[1],"J",1)==1); CHECK(read(result[0],&b,1)==1 && b=='J'); CHECK(write(command[1],"A",1)==1); CHECK(read(result[0],&b,1)==1 && b=='A');
-    int synced=0; for(int i=0;i<200;++i) { if (!dm_ldn_get_network(c,&n,NULL,0) && n.advertise_size==13 && !memcmp(n.advertise,"cross process",13)) {synced=1;break;} pause_ms(5); } CHECK(synced);
-#ifdef DM_LDN_NET_TEST
-    // After discovery/control, game datagrams traverse the actual Horizon
-    // socket translator, using the address learned from the remote NodeInfo.
-    CHECK(write(command[1],"B",1)==1); uint16_t port; CHECK(read(result[0],&port,2)==2); int data=dm_net_socket(2,2,0); CHECK(data>=0);
-    guest_address a=guest_addr(htonl(n.nodes[0].ip),ntohs(port)); CHECK(dm_net_send(data,"guest game request",18,0,&a,sizeof a)==18);
-    dm_net_pollfd ready={data,1,0}; CHECK(dm_net_poll(&ready,1,2000)==1); char payload[32]; CHECK(dm_net_recv(data,payload,sizeof payload,0,NULL,NULL)==16 && !memcmp(payload,"guest game reply",16)); CHECK(!dm_net_close(data)); CHECK(read(result[0],&b,1)==1 && b=='B');
-#endif
-    CHECK(!dm_ldn_disconnect(c,0)); CHECK(dm_ldn_state(c)==4 && dm_ldn_reason(c)==1); CHECK(write(command[1],"D",1)==1); CHECK(read(result[0],&b,1)==1 && b=='D');
-    // Reconnect, then observe an actual EOF from the host worker shutting down.
-    CHECK(!dm_ldn_scan(c,rooms,&count,24,&f,0) && count==1); CHECK(!dm_ldn_connect(c,&rooms[0],&sec,&u,5,0)); CHECK(write(command[1],"X",1)==1); int status; CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
-    int lost=0; for(int i=0;i<200;++i) { if(dm_ldn_state(c)==4) {lost=1;break;} pause_ms(5); } CHECK(lost && dm_ldn_reason(c)==6); CHECK(dm_ldn_get_network(c,&n,NULL,0)!=0);
-    dm_ldn_stop(c); close(command[1]);close(result[0]);
+    return 0;
 }
-#ifdef DM_NET_TEST
-static _Atomic unsigned ldn_discovery_calls;
-static unsigned ldn_discovery_error_at;
-static long ldn_host_down(int fd,const void *bytes,size_t size,int flags,uint32_t address,uint16_t port) {
-    (void)address;unsigned call=atomic_fetch_add(&ldn_discovery_calls,1);
-    if(call==ldn_discovery_error_at) { errno=EHOSTDOWN;return -1; }
-    struct sockaddr_in to={.sin_len=sizeof to,.sin_family=AF_INET,.sin_port=port,.sin_addr={htonl(INADDR_LOOPBACK)}};
-    return sendto(fd,bytes,size,flags,(struct sockaddr *)&to,sizeof to);
-}
-static void automatic_discovery(void) {
-    dm_net_set_multicast_allowed(0); unsetenv("DM_NET_DISCOVERY_PEER");
-    // The only reachable loopback neighbor is 127.0.0.1. The validated adapter
-    // fixture's /24 makes the worker send the unchanged scan via unicast.
-    dm_net_test_interface adapter={htonl(0x7f000002),htonl(0xffffff00),if_nametoindex("lo0"),IFF_UP|IFF_BROADCAST,1};
-    CHECK(adapter.index); dm_net_test_set_interface(&adapter);
-    unsigned hp=free_port(SOCK_DGRAM),sp=free_port(SOCK_DGRAM);
-    dm_ldn_transport ht=transport(hp,hp,1),st=transport(sp,hp,2);
-    st.address=adapter.address;st.mask=adapter.mask;st.discovery=st.address|~st.mask;
-    dm_ldn_context *host=dm_ldn_start(&ht,NULL,NULL),*station=dm_ldn_start(&st,NULL,NULL); CHECK(host && station);
-    CHECK(!dm_ldn_open(host,1) && !dm_ldn_open(station,0));
-    dm_ldn_network_config cfg=config();dm_ldn_security_config sec=security();dm_ldn_user owner=user("auto host");
-    CHECK(!dm_ldn_create(host,&cfg,&sec,&owner,NULL,0,NULL));
-    dm_ldn_filter filter={0};dm_ldn_network rooms[24];int count=0;
-    CHECK(!dm_ldn_scan(station,rooms,&count,24,&filter,0));
-    CHECK(count==1 && !strcmp(rooms[0].nodes[0].name,"auto host") && rooms[0].nodes[0].ip==INADDR_LOOPBACK);
-    dm_ldn_stop(station);
-    // Destination-specific EHOSTDOWN must be skipped both at the first
-    // neighbor and after a successful send in the worker's sweep.
-    for(unsigned fault=0;fault<2;++fault) {
-        dm_net_set_multicast_allowed(0);station=dm_ldn_start(&st,NULL,NULL);CHECK(station);CHECK(!dm_ldn_open(station,0));
-        ldn_discovery_error_at=fault;atomic_store(&ldn_discovery_calls,0);dm_net_test_set_discovery_sender(ldn_host_down);
-        CHECK(!dm_ldn_scan(station,rooms,&count,24,&filter,0)&&count==1&&atomic_load(&ldn_discovery_calls)>fault+1);
-        dm_net_test_set_discovery_sender(NULL);dm_ldn_stop(station);
+
+static void check_offline_hooks(void) {
+    const char *names[] = {
+        "_ZN2nn3ldn10InitializeEv",
+        "_ZN2nn3ldn8FinalizeEv",
+        "_ZN2nn3ldn8GetStateEv",
+        "_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE",
+        "_ZN2nn3ldn11OpenStationEv",
+        "_ZN2nn3ldn12CloseStationEv",
+        "_ZN2nn3ldn15OpenAccessPointEv",
+        "_ZN2nn3ldn16CloseAccessPointEv",
+        "_ZN2nn3ldn10DisconnectEv",
+        "_ZN2nn3ldn14DestroyNetworkEv",
+        "_ZN2nn3ldn4ScanEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi",
+        "_ZN2nn3ldn11ScanPrivateEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi",
+        "_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE",
+        "_ZN2nn3ldn20CreateNetworkPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiPKNS0_12AddressEntryE",
+        "_ZN2nn3ldn7ConnectERKNS0_11NetworkInfoERKNS0_14SecurityConfigERKNS0_10UserConfigEiNS0_13ConnectOptionE",
+        "_ZN2nn3ldn14ConnectPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiNS0_13ConnectOptionE",
+        "_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE",
+        "_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoEPNS0_16NodeLatestUpdateEi",
+        "_ZN2nn3ldn14GetIpv4AddressEPNS0_11Ipv4AddressEPNS0_10SubnetMaskE",
+        "_ZN2nn3ldn20GetSecurityParameterEPNS0_17SecurityParameterE",
+        "_ZN2nn3ldn16SetAdvertiseDataEPKvm",
+        "_ZN2nn3ldn19GetDisconnectReasonEv",
+        "_ZN2nn3ldn20AddAcceptFilterEntryENS0_10MacAddressE",
+        "_ZN2nn3ldn17ClearAcceptFilterEv",
+        "_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE",
+        "_ZN2nn3ldn6RejectENS0_11Ipv4AddressE",
+        "_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) (void)hook(names[i]);
+
+    const dm_net_mode_t non_lan[] = {DM_NET_OFF, DM_NET_ONLINE};
+    for (size_t i = 0; i < 2; i++) {
+        g_test_mode = non_lan[i];
+        int count = 7;
+        uint32_t ip = 1, mask = 2;
+        ldn_netinfo ni;
+        CHECK(h_ldn_Init() == RES_FAIL, "Initialize fails outside DM_NETWORK=lan");
+        CHECK(h_ldn_State() == 0, "GetState is 0 outside DM_NETWORK=lan");
+        CHECK(h_ldn_OpenAp() == RES_FAIL && h_ldn_OpenSta() == RES_FAIL, "OpenAp/OpenSta fail outside DM_NETWORK=lan");
+        CHECK(h_ldn_Scan(&ni, &count, 1, NULL, 0) == RES_FAIL && count == 0, "Scan fails and zeros count outside DM_NETWORK=lan");
+        CHECK(h_ldn_Ip(&ip, &mask) == RES_FAIL && ip == 0 && mask == 0, "GetIpv4Address fails and zeros outputs outside DM_NETWORK=lan");
+        CHECK(h_ldn_NetInfo(&ni) == RES_FAIL && h_ldn_NetInfoUpd(&ni, NULL, 0) == RES_FAIL, "GetNetworkInfo fails outside DM_NETWORK=lan");
+        CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside DM_NETWORK=lan");
+        h_ldn_Fini();
     }
-    // A capable native sender keeps its original destination and also probes
-    // restricted peers. The logical loopback broadcast itself reaches no peer;
-    // finding this real host therefore requires the complementary unicast.
-    dm_net_set_multicast_allowed(1);station=dm_ldn_start(&st,NULL,NULL);CHECK(station);CHECK(!dm_ldn_open(station,0));
-    CHECK(!dm_ldn_scan(station,rooms,&count,24,&filter,0));CHECK(count==1&&dm_net_multicast_allowed()==1);
-    dm_ldn_stop(station);
-    // The same error on the original native broadcast remains visible and
-    // must not launch a complementary sweep to the reachable host.
-    station=dm_ldn_start(&st,NULL,NULL);CHECK(station);CHECK(!dm_ldn_open(station,0));
-    ldn_discovery_error_at=0;atomic_store(&ldn_discovery_calls,0);dm_net_test_set_discovery_sender(ldn_host_down);
-    CHECK(dm_ldn_scan(station,rooms,&count,24,&filter,0)!=0&&count==0&&atomic_load(&ldn_discovery_calls)==1);
-    dm_net_test_set_discovery_sender(NULL);dm_ldn_stop(station);
-    // Create the actual native socket without SO_BROADCAST, then simulate a
-    // claimed capability. The kernel refuses native broadcast: supplemental
-    // unicast must not hide that error by discovering the otherwise reachable host.
-    dm_net_set_multicast_allowed(0);st.discovery=htonl(UINT32_MAX);station=dm_ldn_start(&st,NULL,NULL);CHECK(station);CHECK(!dm_ldn_open(station,0));
-    dm_net_set_multicast_allowed(1);CHECK(dm_ldn_scan(station,rooms,&count,24,&filter,0)!=0&&count==0);
-    dm_ldn_stop(station);dm_ldn_stop(host);dm_net_test_set_interface(NULL);dm_net_set_multicast_allowed(1);
+    CHECK(g_unexpected == 0, "offline LDN checks never touch ipconfig");
+    g_test_mode = DM_NET_LAN;
 }
-#endif
+
+static void check_wire_codec(void) {
+    // Round-trip a sparse 0x480 NetworkInfo (compresses heavily with zero-runs > 255)
+    ldn_netinfo src;
+    memset(&src, 0, sizeof src);
+    src.id.intent.lcid = 0x01006f8002326000ull;
+    src.id.intent.scene_id = 3;
+    src.ldn.node_count_max = 8;
+    src.ldn.node_count = 1;
+    memcpy(src.ldn.nodes[0].user_name, "Orville", 8);
+    src.ldn.adv_size = 4;
+    memcpy(src.ldn.adv, "ACNH", 4);
+
+    uint8_t pkt[LDN_BUF], out[LDN_BUF];
+    size_t plen = 0, olen = 0;
+    int type = -1;
+    CHECK(ldn_encode(LDN_PKT_SCANRESP, &src, sizeof src, pkt, sizeof pkt, &plen) == 0 && plen < sizeof src, "sparse NetworkInfo compresses");
+    CHECK(pkt[5] == 1, "compressed flag set");
+    CHECK(ldn_parse(pkt, plen - 1, &type, out, sizeof out, &olen) == 0, "truncated body asks for more bytes");
+    CHECK(ldn_parse(pkt, LDN_HDR - 1, &type, out, sizeof out, &olen) == 0, "truncated header asks for more bytes");
+    CHECK(ldn_parse(pkt, plen, &type, out, sizeof out, &olen) == (int)plen && type == LDN_PKT_SCANRESP &&
+          olen == sizeof src && !memcmp(out, &src, sizeof src), "compressed NetworkInfo round-trips");
+
+    // Incompressible payload stays uncompressed
+    uint8_t dense[128];
+    for (size_t i = 0; i < sizeof dense; i++) dense[i] = (uint8_t)((i % 255) + 1);
+    CHECK(ldn_encode(LDN_PKT_CONNECT, dense, sizeof dense, pkt, sizeof pkt, &plen) == 0 && pkt[5] == 0, "incompressible data sent raw");
+    CHECK(ldn_parse(pkt, plen, &type, out, sizeof out, &olen) == (int)plen && olen == sizeof dense && !memcmp(out, dense, sizeof dense), "raw payload round-trips");
+
+    // Malformed packets rejected
+    pkt[0] ^= 0xff;
+    CHECK(ldn_parse(pkt, plen, &type, out, sizeof out, &olen) == -1, "bad magic rejected");
+    pkt[0] ^= 0xff;
+    pkt[5] = 2;
+    CHECK(ldn_parse(pkt, plen, &type, out, sizeof out, &olen) == -1, "invalid compressed flag rejected");
+    // Corrupt zero-run: trailing 0 without count byte
+    uint8_t bad_z[LDN_HDR + 1] = {0};
+    uint32_t magic = LDN_MAGIC; uint16_t len = 1, dlen = 1;
+    memcpy(bad_z, &magic, 4); bad_z[4] = LDN_PKT_SYNC; bad_z[5] = 1; memcpy(bad_z + 6, &len, 2); memcpy(bad_z + 8, &dlen, 2);
+    CHECK(ldn_parse(bad_z, sizeof bad_z, &type, out, sizeof out, &olen) == -1, "truncated zero-run rejected");
+    // Oversized length field
+    uint16_t huge = LDN_BUF;
+    memcpy(bad_z + 6, &huge, 2);
+    CHECK(ldn_parse(bad_z, sizeof bad_z, &type, out, sizeof out, &olen) == -1, "oversized packet length rejected");
+    // Decompressed length mismatch
+    uint8_t bad_dlen[LDN_HDR + 2] = {0};
+    len = 2; dlen = 10;
+    memcpy(bad_dlen, &magic, 4); bad_dlen[4] = LDN_PKT_SYNC; bad_dlen[5] = 1; memcpy(bad_dlen + 6, &len, 2); memcpy(bad_dlen + 8, &dlen, 2);
+    bad_dlen[LDN_HDR] = 0; bad_dlen[LDN_HDR + 1] = 2;   // decompresses to 3 zeros, not 10
+    CHECK(ldn_parse(bad_dlen, sizeof bad_dlen, &type, out, sizeof out, &olen) == -1, "decompressed length mismatch rejected");
+}
+
+static void check_loopback_room(void) {
+    ldn_ctx ap, sta1, sta2;
+    init_loopback_ctx(&ap, 0, 0x7f000001u);
+    ap.state_ev = g_ev_ap;
+
+    CHECK(ldn_init(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "AP Initialize enters LDN_INIT");
+    CHECK(ldn_init(&ap) == LDN_RES_INVALID_STATE, "duplicate Initialize rejected");
+    CHECK(ldn_set_adv(&ap, "bad", 3) == LDN_RES_INVALID_STATE, "SetAdvertiseData rejected in LDN_INIT");
+    int ap_sig_before = atomic_load(&g_ap_signals);
+    CHECK(ldn_open_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP && atomic_load(&g_ap_signals) > ap_sig_before,
+          "OpenAccessPoint enters LDN_AP and signals state event");
+
+    // Horizon allows SetAdvertiseData and SetStationAcceptPolicy in LDN_AP and preserves them across CreateNetwork.
+    const uint8_t adv1[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
+    CHECK(ldn_set_adv(&ap, adv1, sizeof adv1) == RES_OK, "SetAdvertiseData succeeds in LDN_AP before CreateNetwork");
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_DENY) == RES_OK, "SetStationAcceptPolicy succeeds in LDN_AP before CreateNetwork");
+
+    ap.test_default_lcid = 0x01006f8002326000ull;
+    ldn_netcfg cfg = {0};
+    cfg.intent.lcid = UINT64_MAX;   // AutoLocalCommunicationId (-1) -> resolved to app's LocalCommunicationId
+    cfg.intent.scene_id = 7;
+    cfg.channel = 11;
+    cfg.node_count_max = 4;
+    cfg.lc_version = 3;
+    ldn_seccfg sec = {.security_mode = 0, .passphrase_size = 4, .passphrase = "1234"};   // Any (0) -> normalized to Product (1)
+    ldn_usercfg host_user = {.user_name = "HostIsland"};
+
+    CHECK(ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED && ap.bound_port != 0,
+          "CreateNetwork binds ephemeral loopback port and enters LDN_AP_CREATED");
+
+    uint32_t ip = 0, mask = 0;
+    CHECK(ldn_get_ipv4(&ap, &ip, &mask) == RES_OK && ip == 0x7f000001u && mask == 0xff000000u, "GetIpv4Address returns host byte order");
+    ldn_secprm sp = {0};
+    ldn_netcfg got_cfg = {0};
+    ldn_netinfo ap_ni = {0};
+    ldn_node_update ap_upd[8] = {0};
+    CHECK(ldn_get_secprm(&ap, &sp) == RES_OK && ldn_get_netcfg(&ap, &got_cfg) == RES_OK &&
+          got_cfg.intent.lcid == ap.test_default_lcid && got_cfg.channel == 11 && got_cfg.node_count_max == 4 && got_cfg.lc_version == 3,
+          "GetSecurityParameter and GetNetworkConfig match created room with resolved AutoLocalCommunicationId");
+    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_ni.ldn.node_count == 1 && ap_upd[0].state_change == LDN_CHANGE_CONNECT &&
+          ap_ni.ldn.security_mode == 1 && ap_ni.ldn.accept_policy == LDN_POLICY_DENY &&
+          ap_ni.ldn.adv_size == sizeof adv1 && !memcmp(ap_ni.ldn.adv, adv1, sizeof adv1),
+          "CreateNetwork normalizes SecurityMode and preserves pre-set advertise data and accept policy");
+    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_upd[0].state_change == LDN_CHANGE_NONE,
+          "second GetNetworkInfo clears NodeLatestUpdate");
+
+    // Station 1 scans with matching & non-matching ScanFilter (including AutoLocalCommunicationId, BSSID, and no-broadcast fallback)
+    init_loopback_ctx(&sta1, ap.bound_port, 0x7f000002u);
+    sta1.state_ev = g_ev_sta1;
+    sta1.test_default_lcid = ap.test_default_lcid;
+    sta1.test_no_broadcast = 1;
+    int sta1_sig_before = atomic_load(&g_sta1_signals);
+    CHECK(ldn_init(&sta1) == RES_OK && ldn_open_sta(&sta1) == RES_OK && atomic_load(&g_sta1_signals) > sta1_sig_before,
+          "Station 1 enters LDN_STA and signals state event");
+
+    ldn_filter miss = {0};
+    miss.id.intent.lcid = 0xdeadbeefull;
+    miss.flag = LDN_FILTER_LCID;
+    ldn_netinfo scanned[4];
+    int nscan = -1;
+    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &miss, 0) == RES_OK && nscan == 0, "ScanFilter excludes non-matching lcid");
+
+    // Public Scan ignores BSSID flag, while ScanPrivate enforces it; AutoLocalCommunicationId (-1) matches resolved AP lcid.
+    ldn_filter match = {0};
+    match.id.intent.lcid = UINT64_MAX;
+    match.id.intent.scene_id = 7;
+    match.network_type = 3;   // NetworkType_All bitmask includes NetworkType_Ldn (2)
+    match.bssid.raw[0] = 0xfe;
+    match.ssid = ap_ni.common.ssid;
+    match.flag = LDN_FILTER_LCID | LDN_FILTER_SCENE | LDN_FILTER_NETTYPE | LDN_FILTER_BSSID | LDN_FILTER_SSID;
+    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &match, 1) == RES_OK && nscan == 0, "ScanPrivate enforces BSSID filter");
+    int found_ap = ldn_scan(&sta1, scanned, &nscan, 4, &match, 0) == RES_OK && nscan == 1;
+    CHECK(found_ap, "Public Scan ignores BSSID flag, resolves AutoLocalCommunicationId, and succeeds without SO_BROADCAST");
+    if (!found_ap) goto cleanup_sta1;
+    CHECK(scanned[0].id.intent.lcid == ap.test_default_lcid &&
+          scanned[0].ldn.adv_size == sizeof adv1 && !memcmp(scanned[0].ldn.adv, adv1, sizeof adv1),
+          "Scan returns resolved lcid and pre-create advertise data");
+    match.bssid = ap_ni.common.bssid;
+    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &match, 1) == RES_OK && nscan == 1, "ScanPrivate matches AP BSSID");
+
+    // Pre-create Deny policy blocks Station 1 until AP opens acceptance.
+    ldn_usercfg u1 = {.user_name = "Visitor1"};
+    CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == LDN_RES_CONNECT_FAILED && ldn_get_state(&sta1) == LDN_STA,
+          "pre-create Deny policy rejects Station 1");
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_ACCEPT) == RES_OK, "AP switches policy to Accept");
+    CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
+          "Station 1 connects and receives SyncNetwork");
+    CHECK(wait_for_nodes(&ap, 2), "AP sees 2 connected nodes after Station 1 joins");
+
+    ldn_node_update sta1_upd[8] = {0};
+    ldn_netinfo sta1_ni = {0};
+    CHECK(ldn_get_netinfo(&sta1, &sta1_ni, sta1_upd, 8) == RES_OK && sta1_ni.ldn.node_count == 2 &&
+          sta1_ni.ldn.nodes[1].ipv4 == 0x7f000002u && !strcmp(sta1_ni.ldn.nodes[1].user_name, "Visitor1") &&
+          sta1_upd[0].state_change == LDN_CHANGE_CONNECT && sta1_upd[1].state_change == LDN_CHANGE_CONNECT,
+          "Station 1 SyncNetwork carries both nodes and initial Connect updates");
+
+    // AcceptPolicy checks before Station 2 joins
+    init_loopback_ctx(&sta2, ap.bound_port, 0x7f000003u);
+    sta2.state_ev = g_ev_sta2;
+    CHECK(ldn_init(&sta2) == RES_OK && ldn_open_sta(&sta2) == RES_OK, "Station 2 enters LDN_STA");
+    ldn_usercfg u2 = {.user_name = "Visitor2"};
+
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_DENY) == RES_OK, "AP sets Deny policy");
+    CHECK(ldn_connect(&sta2, &scanned[0], &u2, 3) == LDN_RES_CONNECT_FAILED && ldn_get_state(&sta2) == LDN_STA,
+          "Deny policy rejects Station 2 cleanly");
+
+    ldn_mac mac2;
+    ldn_make_mac(0x7f000003u, &mac2);
+    uint64_t mac2_raw = 0;
+    for (int i = 0; i < 6; i++) mac2_raw |= (uint64_t)mac2.raw[i] << (8 * i);
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_WHITELIST) == RES_OK && ldn_clear_filter(&ap) == RES_OK &&
+          ldn_add_filter(&ap, mac2_raw) == RES_OK, "AP whitelists Station 2 MAC");
+    CHECK(ldn_connect(&sta2, &scanned[0], &u2, 3) == RES_OK && ldn_get_state(&sta2) == LDN_STA_CONNECTED,
+          "whitelisted Station 2 connects");
+    CHECK(wait_for_nodes(&ap, 3) && wait_for_nodes(&sta1, 3) && wait_for_nodes(&sta2, 3),
+          "all 3 participants sync to node_count == 3");
+
+    // Room peer roster excludes self and lists the other two nodes
+    uint32_t room_peers[8] = {0};
+    size_t np = ldn_ctx_room_peers(&sta1, room_peers, 8);
+    CHECK(np == 2 &&
+          ((room_peers[0] == htonl(0x7f000001u) && room_peers[1] == htonl(0x7f000003u)) ||
+           (room_peers[0] == htonl(0x7f000003u) && room_peers[1] == htonl(0x7f000001u))),
+          "ldn_ctx_room_peers lists AP and Station 2 for Station 1");
+
+    // Advertise update propagates to all stations
+    const uint8_t adv2[] = "DODO-OPEN";
+    CHECK(ldn_set_adv(&ap, adv2, sizeof adv2) == RES_OK, "AP updates advertise data");
+    CHECK(wait_for_adv(&sta1, adv2, sizeof adv2) && wait_for_adv(&sta2, adv2, sizeof adv2),
+          "advertise data update syncs to both stations");
+
+    // AP rejects Station 2 -> Station 2 drops to LDN_STA, AP and Station 1 see node_count == 2 and Disconnect update
+    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK, "consume AP pending updates before Reject");
+    CHECK(ldn_reject(&ap, 0x7f000003u) == RES_OK, "AP rejects Station 2");
+    CHECK(wait_for_state(&sta2, LDN_STA) && sta2.disconnect_reason == 4, "rejected Station 2 transitions to LDN_STA");
+    CHECK(wait_for_nodes(&ap, 2) && wait_for_nodes(&sta1, 2), "AP and Station 1 drop to 2 nodes after Reject");
+    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_upd[2].state_change == LDN_CHANGE_DISCONNECT,
+          "AP NodeLatestUpdate marks node 2 disconnected");
+
+    // Station 1 disconnects -> AP drops to 1 node
+    CHECK(ldn_disconnect(&sta1) == RES_OK && ldn_get_state(&sta1) == LDN_STA, "Station 1 disconnects cleanly");
+    CHECK(wait_for_nodes(&ap, 1), "AP drops to 1 node after Station 1 disconnects");
+    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_upd[1].state_change == LDN_CHANGE_DISCONNECT,
+          "AP NodeLatestUpdate marks node 1 disconnected");
+
+    CHECK(atomic_load(&g_ap_signals) > 0 && atomic_load(&g_sta1_signals) > 0 && atomic_load(&g_sta2_signals) > 0,
+          "state change events fired for AP and both stations");
+
+    CHECK(ldn_destroy_network(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP, "DestroyNetwork returns AP to LDN_AP");
+    CHECK(ldn_close_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "CloseAccessPoint returns AP to LDN_INIT");
+    CHECK(ldn_close_sta(&sta1) == RES_OK && ldn_close_sta(&sta2) == RES_OK, "CloseStation returns stations to LDN_INIT");
+    destroy_ctx(&sta2);
+cleanup_sta1:
+    destroy_ctx(&sta1);
+    destroy_ctx(&ap);
+    CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released");
+}
+
+static void check_pktinfo_send(void) {
+    unsigned lo0 = if_nametoindex("lo0");
+    CHECK(lo0 != 0, "lo0 interface exists for IP_PKTINFO send check");
+    if (!lo0) return;
+
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(rx >= 0 && tx >= 0, "open UDP sockets for IP_PKTINFO send check");
+    if (rx < 0 || tx < 0) { if (rx >= 0) close(rx); if (tx >= 0) close(tx); return; }
+
+    struct sockaddr_in bound = {.sin_len = sizeof bound, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t blen = sizeof bound;
+    CHECK(ldn_set_sock_defaults(rx, 0) == 0 && ldn_set_sock_defaults(tx, 0) == 0 &&
+          bind(rx, (const struct sockaddr *)&bound, sizeof bound) == 0 &&
+          getsockname(rx, (struct sockaddr *)&bound, &blen) == 0,
+          "bind loopback UDP receiver for IP_PKTINFO check");
+
+    // Non-loopback ctx triggers the real Darwin sendmsg + IP_PKTINFO path.
+    ldn_ctx real_ctx = {0};
+    int sent_ok = ldn_send_udp(&real_ctx, tx, LDN_PKT_SCAN, NULL, 0, &bound, lo0, 0) == 0;
+    struct pollfd p = {.fd = rx, .events = POLLIN};
+    uint8_t dgram[LDN_BUF], body[LDN_BUF];
+    int ptype = -1;
+    size_t blen_out = 0;
+    ssize_t got = (sent_ok && poll(&p, 1, 200) > 0) ? recv(rx, dgram, sizeof dgram, MSG_DONTWAIT) : -1;
+    CHECK(sent_ok && got > 0 && ldn_parse(dgram, (size_t)got, &ptype, body, sizeof body, &blen_out) > 0 && ptype == LDN_PKT_SCAN,
+          "ldn_send_udp delivers packet via Darwin IP_PKTINFO sendmsg");
+    close(rx);
+    close(tx);
+}
+
 int main(void) {
-#ifdef DM_LDN_NET_TEST
-    setenv("DM_NETWORK","ldn",1); CHECK(dm_net_enabled());
-#endif
-    protocol(); local(); three_players(); peer_fixture();
-#ifdef DM_NET_TEST
-    automatic_discovery();
-#endif
-    printf("LDN: %u checks passed (protocol, malformed streams, real two-process discovery/session, a three-player room).\n",checks); return 0;
+    check_offline_hooks();
+    check_wire_codec();
+    check_pktinfo_send();
+    check_loopback_room();
+    printf("t_ldn: %d checks, %d failed\n", checks, fails);
+    return fails != 0;
 }

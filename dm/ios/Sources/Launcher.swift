@@ -1,7 +1,8 @@
-// Launcher: the settings screen shown before the game starts (front_ios.m dm_show_launcher). Its settings come from the app's dm/launcher.json (an app of several programs: dm/p<N>/launcher.json), which build_ipa.sh writes for this game
-// from dm/games/settings.tsv (dm/games/settings.py): each sets an environment variable the host reads when the game starts. A variable an env file set (Documents/env.txt, the bundle's
-// dm/env.txt; main.m lists them in DM_ENV_FILE_KEYS) is shown but kept. All settings share one screen, grouped by section (rows: LauncherRow.swift). Choices that differ from the game's default are kept
-// in UserDefaults; Reset to tested defaults shows the defaults, and Play then forgets them. DM_LAUNCHER=0 in Documents/env.txt starts the game at once with the saved choices; DM_SAVED_CHOICES=0 ignores them (and keeps them)
+// Launcher: the settings screen shown before the game starts (front_ios.m dm_show_launcher). Its settings come from the app's dm/launcher.json (an app of several programs: dm/p<N>/launcher.json),
+// which build_ipa.sh writes for this game from dm/games/settings.tsv (dm/games/settings.py): each sets an environment variable the host reads when the game starts. A variable an env file set
+// (Documents/env.txt, the bundle's dm/env.txt; main.m lists them in DM_ENV_FILE_KEYS) is shown but kept. Shares the Switch-style card/row system and Basic/Advanced split with the Mac settings
+// window (LauncherRow.swift). Choices that differ from the game's default are kept in UserDefaults; Reset to Tested Defaults shows the defaults, and Play then forgets them. DM_LAUNCHER=0 in
+// Documents/env.txt starts the game at once with the saved choices; DM_SAVED_CHOICES=0 ignores them (and keeps them).
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -9,11 +10,10 @@ import os
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
 
-
 /// Cloud saves: an iCloud Drive folder shared with the Mac app (chosen in its settings window's
-/// Cloud saves too). The host brings the save in from there when the game starts and
+/// Cloud saves row too). The host brings the save in from there when the game starts and
 /// sends it there after each save (dm/host/save_sync.h); the folder is a bookmark (CloudSaves.m).
-private struct CloudSavesSection: View {
+private struct IOSCloudSavesRow: View {
     let checking: Bool
     let folder: String
     let note: String
@@ -21,118 +21,33 @@ private struct CloudSavesSection: View {
     let clear: () -> Void
 
     var body: some View {
-        Section {
-            HStack {
-                Text("Cloud saves")
-                Spacer()
-                Text(folder.isEmpty ? "Off" : (folder as NSString).lastPathComponent)
-                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+        HStack(spacing: 12) {
+            RowLabel(icon: "icloud", changed: !folder.isEmpty, changedHelp: "Cloud saves enabled") {
+                HStack(spacing: 6) {
+                    Text("Cloud saves")
+                    InfoButton(title: "Cloud saves",
+                               text: "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups.")
+                }
+                if !folder.isEmpty {
+                    Text((folder as NSString).lastPathComponent)
+                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Button(folder.isEmpty ? "Choose a folder in iCloud Drive…" : "Choose a different folder…", action: choose)
-                .disabled(checking)
-            if !folder.isEmpty {
-                Button("Turn off cloud saves", role: .destructive, action: clear)
-                    .disabled(checking)
-            }
-        } footer: {
-            Text(note.isEmpty
-                 ? "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups."
-                 : note)
-        }
-    }
-}
-
-/// The birthday a game reads from the Nintendo Account info in Nextendo mode (hle_account.c, DM_NEXTENDO_BIRTHDAY), when the Nextendo account gives none (the host
-/// takes the account's first); iOS does not give apps the owner's. Kept under its own key as YYYY-MM-DD; 2000-01-01 (what Ryujinx-Nextendo and Mush8 send) until the player picks one
-private let nextendoBirthdayKey = "nextendo.birthday"
-private let nextendoBirthdayDefault = "2000-01-01"
-private let nextendoBirthdayFormat: DateFormatter = {
-    let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.calendar = Calendar(identifier: .gregorian)
-    f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd"; return f
-}()
-
-/// Nextendo: the account a game in Nextendo mode plays online with (NextendoSignIn.m). Only in an app built with --nextendo.
-private struct NextendoSection: View {
-    @State private var account: String? = nil
-    @State private var note = ""
-    @State private var busy = false
-    @AppStorage(nextendoBirthdayKey) private var birthday = nextendoBirthdayDefault
-    private var birthdayDate: Binding<Date> {
-        Binding(get: { nextendoBirthdayFormat.date(from: birthday) ?? nextendoBirthdayFormat.date(from: nextendoBirthdayDefault)! },
-                set: { birthday = nextendoBirthdayFormat.string(from: $0) })
-    }
-
-    var body: some View {
-        Section {
-            HStack {
-                Text("Nextendo account")
-                Spacer()
-                Text(busy ? "Checking…" : account ?? "Not signed in").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            }
-            if dm_nextendo_signed_in() {
-                DatePicker("Birthday, if Nextendo has none", selection: birthdayDate, in: ...Date(), displayedComponents: .date)
-                Button("Sign out", role: .destructive) { dm_nextendo_sign_out(); account = nil; note = "" }.disabled(busy)
+            Spacer(minLength: 8)
+            if folder.isEmpty {
+                Button("Choose Folder…", action: choose).disabled(checking)
             } else {
-                Button("Sign in…") {
-                    busy = true; note = ""
-                    dm_nextendo_sign_in { a, e in busy = false; account = a; note = e ?? "" }
-                }.disabled(busy)
+                Menu("Change…") {
+                    Button("Choose Another Folder…", action: choose)
+                    Button("Turn Off Cloud Saves", role: .destructive, action: clear)
+                }
+                .disabled(checking)
+                .fixedSize()
             }
-        } header: { Text("Online") } footer: {
-            Text(note.isEmpty ? "Online play goes through Nextendo, a community service. Set Network to Nextendo to use it. Nextendo asks for a verified e-mail address and a Discord link before online play." : note)
         }
-        .onAppear {
-            guard dm_nextendo_signed_in() else { return }
-            busy = true
-            dm_nextendo_check { a, e in busy = false; account = a; note = e ?? "" }
-        }
-    }
-}
-
-/// The name other players see (DM_NICK; hle_account.c GetNickname). Empty: the Nextendo username in Nextendo mode, else Player. At most 10 characters, a Switch
-/// nickname's limit, which game menus are sized for. Kept under its own key, as VPN play's choices are, and put in the environment at Play while Network is not offline
-private let playerNameKey = "player.name"
-private let playerNameMax = 10
-private struct PlayerNameSection: View {
-    @Binding var name: String
-    let fixed: Bool   // an env file or the launch set DM_NICK: shown, not changed
-
-    var body: some View {
-        Section {
-            TextField("Use my Nextendo name", text: $name)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(fixed)
-                .onChange(of: name) { _, typed in if typed.count > playerNameMax { name = String(typed.prefix(playerNameMax)) } }
-        } header: { Text("Player name") } footer: {
-            Text(fixed ? "Set by an env file or at launch." : "The name other players see, up to 10 characters. Leave it empty to use your Nextendo username (Player when not signed in).")
-        }
-    }
-}
-
-/// VPN play (DM_NET_VPN and DM_NET_DISCOVERY_PEER; docs/reference/services.md, Local play over a VPN): LAN and Local wireless with friends on other networks, through
-/// a VPN app every player is on. Not rows of the settings list, since an address is none of its kinds (docs/frontends.md): the choices are kept under keys of their own
-/// (vpnPlay.on, vpnPlay.host) and LauncherView puts them in the environment at Play: a typed host's address by itself, else the switch. Shown while Network is LAN, Local wireless or Automatic.
-private func vpnAddressValid(_ s: String) -> Bool { var a = in_addr(); return inet_pton(AF_INET, s, &a) == 1 }
-private struct VpnSection: View {
-    @Binding var on: Bool
-    @Binding var host: String
-    let fixed: Bool   // an env file or the launch set one of the two: shown, not changed
-
-    private var footer: String {
-        if fixed { return "Set by an env file or at launch." }
-        let h = host.trimmingCharacters(in: .whitespaces)
-        if !h.isEmpty && !vpnAddressValid(h) { return "That isn't an IPv4 address. It looks like 100.101.2.3." }
-        if !h.isEmpty { return "You'll join the host at this address through your VPN app." }
-        return "For friends on other networks, all on the same Tailscale, ZeroTier or NetBird network. To join on Tailscale or NetBird, type the host's address from the VPN app (100.x.x.x). To host, or to join on ZeroTier, turn on Play over a VPN."
-    }
-
-    var body: some View {
-        Section {
-            // An address alone is VPN play for a joiner; the switch is for the host and ZeroTier, who type none (LauncherView.applyVpn)
-            TextField("Host's VPN address", text: $host)
-                .keyboardType(.numbersAndPunctuation).textInputAutocapitalization(.never).autocorrectionDisabled()
-            if host.trimmingCharacters(in: .whitespaces).isEmpty { Toggle("Play over a VPN", isOn: $on) }
-        } header: { Text("VPN play") } footer: { Text(footer) }
-        .disabled(fixed)
     }
 }
 
@@ -140,44 +55,48 @@ private struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let play: () -> Void
     @State private var memory = os_proc_available_memory()
+    @State private var inAdvanced = false
     @State private var checking = false
     @State private var check = 0   // which Play the running check is for: one the player went on from without it is dropped
     @State private var report: SaveSyncReport?
     @State private var asking: SaveSyncReport.Step?
-    @AppStorage("vpnPlay.on") private var vpnOn = false
-    @AppStorage("vpnPlay.host") private var vpnHost = ""
-
-    @AppStorage(padMapKey) private var padMap = ""
-    private var padMapFixed: Bool { m.fixed.contains("DM_PAD_MAP") }
-    @AppStorage(playerNameKey) private var playerName = ""
-    private var nameFixed: Bool { m.fixed.contains("DM_NICK") }
-    private var nameShown: Bool { ["lan", "ldn", "nextendo", "auto"].contains(m.values["DM_NETWORK"] ?? "") }
-    private var vpnFixed: Bool { m.fixed.contains("DM_NET_VPN") || m.fixed.contains("DM_NET_DISCOVERY_PEER") }
-    private var vpnShown: Bool { ["lan", "ldn", "auto"].contains(m.values["DM_NETWORK"] ?? "") }
-    private var vpnTyped: String { vpnHost.trimmingCharacters(in: .whitespaces) }
-    // A typo in the host's address would leave joiners searching nobody: Play waits for an address or an empty field
-    private var vpnBlocks: Bool { vpnShown && !vpnFixed && !vpnTyped.isEmpty && !vpnAddressValid(vpnTyped) }
     @State private var pickingCloudFolder = false
     @State private var cloudFolder = ""
     @State private var cloudNote = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let publisher: String? = LauncherPublisher.read()
+
+    private var advancedChangedCount: Int {
+        m.settings.filter { !$0.basic && !m.fixed.contains($0.env) && !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
+    }
+
+    private func openAdvanced() {
+        if reduceMotion { inAdvanced = true } else { withAnimation(.snappy(duration: 0.24, extraBounce: 0)) { inAdvanced = true } }
+    }
+
+    private func closeAdvanced() {
+        if reduceMotion { inAdvanced = false } else { withAnimation(.snappy(duration: 0.24, extraBounce: 0)) { inAdvanced = false } }
+    }
 
     var body: some View {
         GeometryReader { geometry in
-            // Landscape: the game's name and Play on the left third, the settings beside them; upright (Rotation, an iPad turned), the name and Play above the settings
+            // Landscape: the game's tile, name and Play on the left third, the settings beside them; upright (Rotation, an iPad turned), the header above the settings
             if geometry.size.width >= geometry.size.height {
                 HStack(spacing: 0) {
                     header(icon: 96)
                         .padding(16)
                         .frame(width: geometry.size.width / 3, height: geometry.size.height)
-                    settingsList.frame(width: geometry.size.width * 2 / 3)
+                    settingsPane.frame(width: geometry.size.width * 2 / 3)
                 }
             } else {
                 VStack(spacing: 0) {
-                    header(icon: 64).padding(.horizontal, 16).padding(.vertical, 12)
-                    settingsList
+                    header(icon: 72).padding(.horizontal, 16).padding(.vertical, 12)
+                    settingsPane
                 }
             }
         }
+        .background(Surface.ground.ignoresSafeArea())
         .preferredColorScheme(.dark)
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
         .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
@@ -221,8 +140,10 @@ private struct LauncherView: View {
         // Rotation turns the screen as soon as it is picked, before Play (front_ios.m dm_rotation_set); the saved pick at once when the screen shows
         .onAppear {
             refreshCloudSaves()
+            LanPlay.follow(m)
             if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
         }
+        .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
         .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
     }
 
@@ -235,73 +156,90 @@ private struct LauncherView: View {
     }
 
     private func header(icon size: CGFloat) -> some View {
-        VStack(spacing: size > 64 ? 16 : 8) {
-            if let icon = appIcon() {
-                Image(uiImage: icon).resizable().frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: size * 22 / 96))
-                    .accessibilityHidden(true)
-            }
+        VStack(spacing: size > 72 ? 14 : 8) {
+            GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: size)
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.title.weight(.bold)).multilineTextAlignment(.center)
-            Text("Version \((info("CFBundleShortVersionString") as? String) ?? "")")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.system(.title, design: .rounded).weight(.bold)).multilineTextAlignment(.center).lineLimit(3)
+            Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
+                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             playButton
         }
     }
 
-    private var settingsList: some View {
-        List {
-            ForEach(m.sections, id: \.self) { section in
-                let rows = m.rows(in: section)
-                if !rows.isEmpty {
-                    Section(section) {
-                        ForEach(rows) { SettingRow(s: $0, m: m) }
+    private var settingsPane: some View {
+        ZStack {
+            if inAdvanced {
+                advancedPage
+                    .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .trailing)))
+            } else {
+                mainPage
+                    .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .leading), removal: .move(edge: .leading)))
+            }
+        }
+        .clipped()
+    }
+
+    private var mainPage: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Box {
+                    ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
+                    AccountUserRow(checking: checking)
+                    IOSCloudSavesRow(
+                        checking: checking,
+                        folder: cloudFolder,
+                        note: cloudNote,
+                        choose: { pickingCloudFolder = true },
+                        clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
+                    )
+                }
+                if PrewarmManifestUpdate.available || PrewarmUpload.available {
+                    Box {
+                        if PrewarmManifestUpdate.available { PrewarmManifestRow() }
+                        if PrewarmUpload.available { PrewarmUploadRow() }
+                    }
+                }
+                Box(inset: false) {
+                    AdvancedNavRow(changed: advancedChangedCount, open: openAdvanced)
+                }
+                Box {
+                    HStack(spacing: 12) {
+                        RowLabel(icon: "memorychip") { Text("Memory available") }
+                        Spacer(minLength: 8)
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
+                            .monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
             }
-            ButtonMappingSection(fixed: padMapFixed)
-            if vpnShown {
-                VpnSection(on: vpnFixed ? .constant(getenv("DM_NET_VPN").map { String(cString: $0) == "1" } ?? false) : $vpnOn,
-                           host: vpnFixed ? .constant(getenv("DM_NET_DISCOVERY_PEER").map { String(cString: $0) } ?? "") : $vpnHost, fixed: vpnFixed)
-            }
-            if nameShown {
-                PlayerNameSection(name: nameFixed ? .constant(getenv("DM_NICK").map { String(cString: $0) } ?? "") : $playerName, fixed: nameFixed)
-            }
-            Section {
-                Button("Reset to tested defaults") { m.reset() }
-                    .disabled(!m.changed)
-            } footer: {
-                Text("Brings back all settings this game was tested with.")
-            }
-            if dm_nextendo_built() { NextendoSection() }
-            // The background save check reads the selected folder until it returns.
-            CloudSavesSection(
-                checking: checking,
-                folder: cloudFolder,
-                note: cloudNote,
-                choose: { pickingCloudFolder = true },
-                clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
-            )
-            if PrewarmManifestUpdate.available || PrewarmUpload.available {
-                Section {
-                    if PrewarmManifestUpdate.available { PrewarmManifestSetting() }
-                    if PrewarmUpload.available { PrewarmUploadSetting() }
-                }
-            }
-            Section {
-                HStack {
-                    Text("Memory available")
-                    Spacer()
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory)).monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
+            .padding(.horizontal, 16).padding(.vertical, 16)
         }
-        .listStyle(.insetGrouped)
-        .contentMargins(.horizontal, 12, for: .scrollContent)
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var advancedPage: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: closeAdvanced) {
+                    Label("Back", systemImage: "chevron.left")
+                }
+                .accessibilityLabel("Back to game settings")
+                Text("Advanced settings").font(.headline).lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(Surface.ground)
+            .overlay(alignment: .bottom) { Divider() }
+            ScrollView {
+                AdvancedSettingsContent(m: m)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
     }
 
     @ViewBuilder var playButton: some View {
-        let button = Button(action: start) { Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large).disabled(checking || vpnBlocks)
+        let button = Button(action: start) {
+            Label("Play", systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).frame(maxWidth: 220)
+        }.controlSize(.large).disabled(checking)
         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
         if checking {
             VStack(spacing: 6) {
@@ -339,11 +277,14 @@ private struct LauncherView: View {
     /// Blocks while the cloud's file downloads (SaveSyncReport.waitMs at most). nil: no report (the host then decides as it always did)
     private static func compare(folder: String) -> SaveSyncReport? {
         // getenv, not ProcessInfo.environment: main.m sets DM_SAVE and applies env.txt after that snapshot
-        guard let save = getenv("DM_SAVE") else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
+        let slot = AccountUsers.effectiveSlot()
+        guard let save = AccountUsers.saveDir(slot: slot) else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
         var buf = [CChar](repeating: 0, count: 1024)
-        let r = folder.withCString { save_sync_report(save, dm_save_title(), $0, SaveSyncReport.waitMs, &buf, buf.count) }
+        let r = save.withCString { savePtr in
+            folder.withCString { save_sync_report_user(savePtr, dm_save_title(), $0, Int32(slot), SaveSyncReport.waitMs, &buf, buf.count) }
+        }
         guard r == 0 else {
-            fputs("launcher: save sync: no report on \(String(cString: save))\n", stderr)
+            fputs("launcher: save sync: no report on \(save)\n", stderr)
             return nil
         }
         let line = String(cString: buf)
@@ -353,49 +294,9 @@ private struct LauncherView: View {
 
     private func go(_ choice: String?) {
         asking = nil
+        AccountUsers.applyToEnv()
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
-        applyVpn()
-        applyNextendoProfile()
-        applyPlayerName()
-        applyPadMap()
         play()
-    }
-
-    /// Button mapping (ButtonMappingSection, LauncherRow.swift): the buttons the player changed, for DmGamepad.m's controllers; what an env file or the launch set stays,
-    /// and DM_SAVED_CHOICES=0 leaves the saved choices out as for the rows
-    private func applyPadMap() {
-        let map = padMapText(padMapParse(padMap))
-        guard !padMapFixed, !m.ignoreSaved, !map.isEmpty else { return }
-        setenv("DM_PAD_MAP", map, 1); fputs("launcher: DM_PAD_MAP=\(map)\n", stderr)
-    }
-
-    /// The typed player name (PlayerNameSection), while Network is not offline; what an env file or the launch set stays, and an empty field leaves the game's default
-    private func applyPlayerName() {
-        let typed = playerName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !nameFixed, nameShown, !typed.isEmpty else { return }
-        setenv("DM_NICK", String(typed.prefix(playerNameMax)), 1); fputs("launcher: DM_NICK set\n", stderr)
-    }
-
-    /// The birthday picked under the Nextendo account and the device's region, for the Nintendo Account info a game reads online (hle_account.c: the Nextendo
-    /// account's own country comes first). What an env file or the launch set stays
-    private func applyNextendoProfile() {
-        guard dm_nextendo_built() else { return }
-        if getenv("DM_NEXTENDO_BIRTHDAY") == nil, let b = UserDefaults.standard.string(forKey: nextendoBirthdayKey), nextendoBirthdayFormat.date(from: b) != nil {
-            setenv("DM_NEXTENDO_BIRTHDAY", b, 1); fputs("launcher: DM_NEXTENDO_BIRTHDAY set\n", stderr)
-        }
-        if getenv("DM_NEXTENDO_COUNTRY") == nil, let region = Locale.current.region?.identifier, region.count == 2, region.allSatisfy({ $0.isASCII && $0.isUppercase }) {
-            setenv("DM_NEXTENDO_COUNTRY", region, 1); fputs("launcher: DM_NEXTENDO_COUNTRY=\(region)\n", stderr)
-        }
-    }
-
-    /// VPN play's two variables, while Network is LAN, Local wireless or Automatic (VpnSection); what an env file or the launch set stays
-    private func applyVpn() {
-        if vpnFixed { fputs("launcher: VPN play kept as the env file or launch set it\n", stderr); return }
-        // A typed host's address is VPN play by itself (a joiner); with none, the switch (the host, or a joiner on ZeroTier, whose network is searched)
-        guard vpnShown && (vpnOn || !vpnTyped.isEmpty) else { return }
-        setenv("DM_NET_VPN", "1", 1)
-        if vpnTyped.isEmpty { fputs("launcher: DM_NET_VPN=1\n", stderr); return }
-        setenv("DM_NET_DISCOVERY_PEER", vpnTyped, 1); fputs("launcher: DM_NET_VPN=1 DM_NET_DISCOVERY_PEER=\(vpnTyped)\n", stderr)
     }
 
     private func appIcon() -> UIImage? {
@@ -420,8 +321,9 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     var host: UIViewController?
     let view = LauncherView(m: model) {
         guard let h = host else { return }
-        host = nil
         model.apply()
+        LanPlay.finish()
+        host = nil
         h.dismiss(animated: false) { done() }
     }
     let h = DmHostingController(rootView: view)

@@ -9,11 +9,7 @@
 // then the data words, whose CMIF part starts 16-byte aligned to the buffer: in a domain session the domain header {u8 type, u8 objects, u16 size, u32 object, u32, u32 token} first,
 // then {"SFCI", version, command, token} and the arguments. The response is the same with {u32 objects, 3 × u32} and {"SFCO", version, result, token}
 #include "hle.h"
-#include "hle_net_diag.h"
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include <pthread.h>
-#include <string.h>
 #include <stdatomic.h>
 
 #define SF_H0 0xd0000u   // session handles: outside the kernel handle table (0x1000 + slot, 4096 slots, hle_thread.c)
@@ -39,9 +35,9 @@ static const struct { const char *name; sf_answer answer; } sf_served[] = {
     // (0xe15, main+0x37080). Offline stand-in: acknowledge and discard events; no queue is retained for Nintendo's later upload (services.md, "Mission events through mnpp:app")
     {"mnpp:app", NULL},
 };
-// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c)
+// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c)
 static const sf_service_ent *sf_registered(unsigned long *n) {
-    unsigned long sz = 0; const sf_service_ent *e = (const sf_service_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swsf", &sz);
+    unsigned long sz = 0; const sf_service_ent *e = (const sf_service_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swsf", &sz);
     *n = e ? sz / sizeof *e : 0; return e;
 }
 
@@ -115,7 +111,6 @@ HLE_FORCE("_ZN2nn2sf4hipc31InitializeHipcServiceResolutionEv", "service name res
 HLE_FORCE("_ZN2nn2sf4hipc29FinalizeHipcServiceResolutionEv", "service name resolution (sm)", void, h_sf_FinRes, void) {}
 HLE_FORCE("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", "connect to a service through sm → a host session for the services the host serves", Result, h_sf_Connect,
           uint32_t *out, const char *name) {
-    uint64_t n8 = 0; if (name) memcpy(&n8, name, strnlen(name, 8));
     for (size_t k = 0; k < sizeof sf_served / sizeof *sf_served; k++)
         if (!strncmp(name, sf_served[k].name, 8)) {
             *out = sf_new(sf_served[k].name, 0, sf_served[k].answer, NULL, NULL); LOG("sf: %s → host session %#x (every request succeeds with zeroed output)", sf_served[k].name, *out);
@@ -124,7 +119,6 @@ HLE_FORCE("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", "connect t
     unsigned long nreg; const sf_service_ent *reg = sf_registered(&nreg);
     for (unsigned long k = 0; k < nreg; k++)
         if (!strncmp(name, reg[k].name, 8)) { *out = sf_new(reg[k].name, 0, reg[k].answer, NULL, NULL); LOG("sf: %s → host session %#x", reg[k].name, *out); return RES_OK; }
-    dmnd_record(DMND_SF, DMND_OP_SF_CONNECT, 0, 0, (int32_t)0xe15u, 0, 0, __builtin_return_address(0), n8);
     LOG("[RED] sf: the game connects to service %.8s itself, which the host does not serve", name);
     return 0xe15u;   // sm ResultNotRegistered
 }

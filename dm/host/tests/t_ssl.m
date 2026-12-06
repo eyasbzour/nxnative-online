@@ -1,360 +1,417 @@
-// Real loopback TLS through the guest's actual C / C++ HLE entries and production socket ownership API.
-// test_ssl_transport.py creates an ephemeral test CA/server and invokes this executable; no user credentials or trust-store mutations.
+// Online-mode nn::ssl (DM_NETWORK=online, hle_ssl.c / hle_ssl_apple.m) through the game's own entry points, on the guest's own sockets (hle_net.c / hle_net_backend.c)
+// against a real local TLS server. test_ssl_transport.py makes an ephemeral test CA and server certificate, serves TLS 1.2 on loopback and runs this; nothing reaches the
+// user's keychain or the system's trust settings. The same CA checks local context setup in offline and LAN modes.
+#include "../hle_net.c"
+#include "../hle_ssl.c"
 #import <Foundation/Foundation.h>
-#import <Security/Security.h>
-#include "../hle.h"
-#include "t_gate_fixture.h"
-#include "../ssl_backend.h"
-#include "../net_socket.h"
-#include <arpa/inet.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
-#include <stdatomic.h>
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
-#include <unistd.h>
 
-static int checks, failures;
-static _Atomic int entered, left, waits;
-static NSData *caPem, *caDer, *clientPki;
-static NSString *systemRoot;
-static unsigned port;
-static char context_key[32], connection_key[32];
-#define CHECK(condition, message) do { checks++; if (!(condition)) { failures++; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, message); } } while (0)
-static uint64_t milliseconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
-void dm_guest_host_wait_begin(void) { atomic_fetch_add(&waits, 1); }
-void dm_guest_host_wait_end(void) {}
-void thr_svc_enter(uint64_t *registers, uint64_t pc) { (void)registers; (void)pc; atomic_fetch_add(&entered, 1); }
-void thr_svc_leave(void) { atomic_fetch_add(&left, 1); }
-int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
-uint64_t gate_dispatch(uint64_t ret, uint64_t *registers) { (void)ret; (void)registers; abort(); }
-uint64_t unimpl_c(unsigned index, uint64_t *registers) { (void)index; (void)registers; abort(); }
-void dm_thread_returned(void) { abort(); }
-static void *hook(const char *name) {
-    fixture_gate_prepare();
-    unsigned long bytes; const hle_force_ent *p = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
-    for (unsigned long i = 0; p && i < bytes / sizeof *p; i++) if (!strcmp(p[i].name, name)) return p[i].fn;
-    fprintf(stderr, "Missing TLS hook: %s\n", name); abort();
+__thread _Atomic int dm_host_work;
+void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, NULL); }
+void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
+uint64_t guest_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
+int dm_detclock_enabled(void) { return 0; }
+
+// Tracks guest-buffer write preparation (dirty-page unprotect before writing guest memory)
+static _Atomic int g_prep_count;
+static _Atomic(void *) g_prep_addr;
+void dm_guest_write_prepare(void *addr, size_t len) { (void)len; atomic_store(&g_prep_addr, addr); atomic_fetch_add(&g_prep_count, 1); }
+
+// Every TLS wait releases the guest core, and the calls balance
+static _Atomic int g_wait_depth, g_wait_entries;
+void dm_thread_native_wait(int entering) {
+    if (entering) { atomic_fetch_add(&g_wait_depth, 1); atomic_fetch_add(&g_wait_entries, 1); }
+    else assert(atomic_fetch_sub(&g_wait_depth, 1) > 0);
 }
-#define H(type, name) ((type)hook(name))
-typedef uint32_t (*ContextCreate)(void *, unsigned);
-typedef uint32_t (*ConnectionCreate)(void *, void *);
-typedef uint32_t (*ObjectCall)(void *);
-typedef uint32_t (*SetInt)(void *, unsigned);
-typedef uint32_t (*Read)(void *, void *, int *, unsigned);
-typedef uint32_t (*Write)(void *, const void *, int *, unsigned);
-typedef uint32_t (*Poll)(void *, unsigned *, const unsigned *, unsigned);
-typedef struct { uint8_t len, family; uint16_t port; uint32_t ip; uint8_t padding[8]; } Address;
-static void identifier_lifecycle(void) {
-    typedef uint32_t (*GetId)(void *, uint64_t *);
-    uint64_t id = UINT64_MAX, context_id = UINT64_MAX, connection_id = UINT64_MAX;
-    CHECK(H(GetId, "nnsslContextGetContextId")(context_key, &id) == 0 && id == 0,
-          "empty C context query succeeds with identifier zero before creation");
-    CHECK(H(GetId, "_ZN2nn3ssl7Context12GetContextIdEPm")(context_key, &id) == 0 && id == 0,
-          "empty C++ context query has the same SDK semantics");
-    CHECK(H(GetId, "nnsslConnectionGetConnectionId")(connection_key, &id) == 0 && id == 0,
-          "empty connection query succeeds with identifier zero");
-    CHECK(H(GetId, "_ZN2nn3ssl10Connection12GetContextIdEPm")(connection_key, &id) == 0 && id == 0,
-          "empty connection has no associated context identifier");
-    CHECK(H(ObjectCall, "nnsslConnectionDoHandshake")(connection_key) != 0 &&
-          H(ConnectionCreate, "nnsslConnectionCreate")(connection_key, context_key) != 0,
-          "identifier queries do not create a context or grant a TLS session");
-    CHECK(H(ContextCreate, "_ZN2nn3ssl7Context6CreateENS1_10SslVersionE")(context_key, 1) == 0 &&
-          H(GetId, "nnsslContextGetContextId")(context_key, &context_id) == 0 && context_id,
-          "C++ context creation after the empty C query produces a real identifier");
-    CHECK(H(ConnectionCreate, "nnsslConnectionCreate")(connection_key, context_key) == 0 &&
-          H(GetId, "nnsslConnectionGetConnectionId")(connection_key, &connection_id) == 0 && connection_id && connection_id != context_id,
-          "connection creation retains a distinct live identifier");
-    CHECK(H(GetId, "_ZN2nn3ssl10Connection12GetContextIdEPm")(connection_key, &id) == 0 && id == context_id,
-          "live connection reports its actual parent context identifier");
-    CHECK(H(ObjectCall, "nnsslConnectionDestroy")(connection_key) == 0 &&
-          H(GetId, "nnsslConnectionGetConnectionId")(connection_key, &id) == 0 && id == 0,
-          "destroyed connection returns to the empty identifier state");
-    CHECK(H(ObjectCall, "nnsslContextDestroy")(context_key) == 0 &&
-          H(GetId, "nnsslContextGetContextId")(context_key, &id) == 0 && id == 0,
-          "destroyed context returns to the empty identifier state");
-    CHECK(H(GetId, "nnsslContextGetContextId")(NULL, &id) == DM_SSL_BAD_POINTER &&
-          H(GetId, "nnsslContextGetContextId")(context_key, NULL) == DM_SSL_BAD_POINTER &&
-          H(GetId, "nnsslConnectionGetConnectionId")(NULL, &id) == DM_SSL_BAD_POINTER &&
-          H(GetId, "nnsslConnectionGetConnectionId")(connection_key, NULL) == DM_SSL_BAD_POINTER,
-          "identifier query null-pointer errors remain failures");
+
+// Guest C-library errno (__errno_location): SSL calls must never clobber it
+static __thread int g_game_errno;
+static int *game_errno_location(void) { return &g_game_errno; }
+void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno_location : NULL; }
+
+static int checks, failed;
+#define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
+static uint64_t ms_now(void) { return guest_ns() / 1000000; }
+static NSData *g_ca_pem;
+static unsigned g_port;
+static char g_ctx[64], g_conn[64];   // stand-ins for the game's nn::ssl::Context / Connection objects: the backend must never write them
+
+static int connected(int type) {   // a guest socket connected to the test server, through the game's own socket entry points
+    int s = h_sk_Socket(2, type, 0);
+    uint8_t a[16] = {16, 2, (uint8_t)(g_port >> 8), (uint8_t)g_port, 127, 0, 0, 1};
+    return s >= 0 && h_sk_Connect(s, a, 16) == 0 ? s : -1;
 }
-static int create(bool import) {
-    memset(context_key, 0xa5, sizeof context_key); memset(connection_key, 0x5a, sizeof connection_key);
-    CHECK(H(ContextCreate, "nnsslContextCreate")(context_key, 32) == 0, "C context create uses caller object pointer");
-    if (import) {
+static int socket_open(int s) { uint8_t a[16]; unsigned n = 16; return h_sk_GetSockName(s, a, &n) == 0; }
+
+static int open_tls_ver(int import_ca, const char *host, unsigned version) {
+    memset(g_ctx, 0xa5, sizeof g_ctx); memset(g_conn, 0x5a, sizeof g_conn);
+    CHECK(h_nssl_CtxCreate(g_ctx, version) == 0, "C context create");
+    if (import_ca) {
         uint64_t id = 0;
-        CHECK(H(uint32_t (*)(void *, uint64_t *, const void *, unsigned, int), "_ZN2nn3ssl7Context15ImportServerPkiEPmPKcjNS0_17CertificateFormatE")(context_key, &id, caPem.bytes, (unsigned)caPem.length, 1) == 0 && id, "actual C++ ImportServerPki imports only a test CA into this context");
+        // Prepend a UTF-8 comment before the PEM block to verify non-ASCII PEM comments are accepted
+        NSMutableData *pem = [NSMutableData dataWithBytes:"# caf\xC3\xA9 CA\n" length:11];
+        [pem appendData:g_ca_pem];
+        CHECK(h_ssl_ImpSrv(g_ctx, &id, pem.bytes, (unsigned)pem.length, 1) == 0 && id, "ImportServerPki takes the test CA (PEM with UTF-8 comment) into this context only");
     }
-    CHECK(H(ConnectionCreate, "nnsslConnectionCreate")(connection_key, context_key) == 0, "C connection create links actual context");
-    CHECK(context_key[0] == (char)0xa5 && connection_key[0] == 0x5a, "no guessed SDK private fields are overwritten");
-    CHECK(H(ObjectCall, "nnsslContextDestroy")(context_key) != 0, "context cannot be destroyed with an active connection");
-    int fd = dm_net_socket(2, 1, 6); Address address = {16, 2, htons(port), htonl(0x7f000001), {0}};
-    CHECK(fd >= 0 && dm_net_connect(fd, &address, sizeof address) == 0, "production guest socket connects to local TLS server");
-    CHECK(H(uint32_t (*)(void *, int), "nnsslConnectionSetSocketDescriptor")(connection_key, fd) == 0, "TLS borrows an owned native duplicate with its generation");
-    return fd;
+    CHECK(h_nssl_CnCreate(g_conn, g_ctx) == 0, "C connection create in that context");
+    CHECK(h_ssl_CtxDestroy(g_ctx) != 0, "a context with a live connection is not destroyed");
+    int s = connected(1);
+    CHECK(s >= DM_NET_FD_BASE, "the guest's TCP socket connects to the local TLS server");
+    CHECK(h_nssl_CnSock(g_conn, s) == 0, "SetSocketDescriptor takes the guest's connected socket");
+    if (host) CHECK(h_nssl_CnHost(g_conn, host, (unsigned)strlen(host) + 1) == 0, "SetHostName (with its NUL, as games pass it)");
+    return s;
 }
-static void hostname(const char *name) { CHECK(H(uint32_t (*)(void *, const char *, unsigned), "nnsslConnectionSetHostName")(connection_key, name, (unsigned)strlen(name)) == 0, "set actual TLS peer hostname"); }
-static uint32_t handshake(bool nonblock) {
-    CHECK(H(SetInt, "nnsslConnectionSetIoMode")(connection_key, nonblock ? 2 : 1) == 0, "select TLS blocking mode");
-    uint64_t deadline = milliseconds() + 5000; unsigned wouldblock = 0;
+static int open_tls(int import_ca, const char *host) { return open_tls_ver(import_ca, host, 32); }
+
+static void close_tls(int s, int guest_closed) {
+    g_game_errno = 42;
+    CHECK(h_nssl_CnDestroy(g_conn) == 0, "connection destroy");
+    CHECK(g_game_errno == 42, "Connection::Destroy never clobbers guest errno");
+    if (!guest_closed) CHECK(!socket_open(s), "Destroy closes the guest's socket (DoNotCloseSocket not set)");
+    CHECK(h_nssl_CtxDestroy(g_ctx) == 0, "context destroy after its connection");
+    CHECK((unsigned char)g_ctx[0] == 0xa5 && (unsigned char)g_conn[0] == 0x5a, "the game's objects are never written");
+}
+static uint32_t handshake(int nonblock) {
+    CHECK(h_nssl_CnIoMode(g_conn, nonblock ? 2 : 1) == 0, "SetIoMode");
+    uint64_t deadline = ms_now() + 5000; unsigned blocked = 0;
     for (;;) {
-        uint32_t r = H(ObjectCall, "nnsslConnectionDoHandshake")(connection_key);
-        if (r != DM_SSL_WOULD_BLOCK) { if (nonblock) CHECK(wouldblock > 0, "nonblocking handshake actually yielded WouldBlock"); return r; }
-        wouldblock++; if (milliseconds() > deadline) return DM_SSL_TIMEOUT;
-        unsigned wanted = 1, ready = 0; H(Poll, "nnsslConnectionPoll")(connection_key, &ready, &wanted, 100);
+        uint32_t r = h_nssl_CnHandshake(g_conn);
+        if (r != DM_SSL_WOULD_BLOCK) { if (nonblock) CHECK(blocked > 0, "a non-blocking handshake returns WouldBlock while the server is slow"); return r; }
+        blocked++; if (ms_now() > deadline) return DM_SSL_TIMEOUT;
+        unsigned want = 1, ready = 0; h_nssl_CnPoll(g_conn, &ready, &want, 100);
     }
 }
-static uint32_t read_some(void *bytes, int *n, unsigned capacity, bool peek) {
-    uint64_t deadline = milliseconds() + 5000;
+static uint32_t read_some(void *buf, int *n, unsigned cap, int peek) {
+    uint64_t deadline = ms_now() + 5000;
     for (;;) {
-        uint32_t result = H(Read, peek ? "nnsslConnectionPeek" : "nnsslConnectionRead")(connection_key, bytes, n, capacity);
-        if (result != DM_SSL_WOULD_BLOCK) return result;
-        if (milliseconds() >= deadline) return DM_SSL_TIMEOUT;
-        unsigned wanted = 1, ready = 0; H(Poll, "nnsslConnectionPoll")(connection_key, &ready, &wanted, 100);
+        uint32_t r = peek ? h_nssl_CnPeek(g_conn, buf, n, cap) : h_nssl_CnReadN(g_conn, buf, n, cap);
+        if (r != DM_SSL_WOULD_BLOCK) return r;
+        if (ms_now() > deadline) return DM_SSL_TIMEOUT;
+        unsigned want = 1, ready = 0; h_nssl_CnPoll(g_conn, &ready, &want, 100);
     }
 }
-static void destroy(int fd, bool already_closed) {
-    CHECK(H(ObjectCall, "nnsslConnectionDestroy")(connection_key) == 0, "TLS connection destroy");
-    if (!already_closed) { Address a; unsigned n = sizeof a; CHECK(dm_net_name(fd, &a, &n, 0) < 0 && dm_net_errno() == 9, "default TLS ownership closes the original generation"); }
-    CHECK(H(ObjectCall, "nnsslContextDestroy")(context_key) == 0, "TLS context released");
-}
+static int greeting(void) { char b[8]; int n = 0; return read_some(b, &n, 5, 0) == 0 && n == 5 && !memcmp(b, "HELLO", 5); }
+static int say(const char *what) { int n = 0; return h_nssl_CnWriteN(g_conn, what, &n, 4) == 0 && n == 4; }
+
 static void trusted(void) {
-    int fd = create(true); hostname("localhost");
-    CHECK(H(uint32_t (*)(void *, int, unsigned), "nnsslConnectionSetOption")(connection_key, 3, 1) == 0, "enable ALPN");
+    int s = open_tls(1, "localhost");
+    CHECK(h_nssl_CnOption(g_conn, 3, 1) == 0, "EnableAlpn");
     uint8_t alpn[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-    CHECK(H(uint32_t (*)(void *, const uint8_t *, unsigned), "nnsslConnectionSetNextAlpnProto")(connection_key, alpn, sizeof alpn) == 0, "SDK19 C ALPN input buffer signature");
-    CHECK(handshake(true) == 0, "trusted loopback TLS handshake validates chain and hostname");
-    unsigned omitted_size = 99, omitted_count = 99;
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *), "nnsslConnectionDoHandshakeWithCertBuffer")(connection_key, &omitted_size, &omitted_count) == 0 && !omitted_size && !omitted_count,
-          "an unregistered certificate buffer performs a verified handshake without exporting certificates");
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *), "_ZN2nn3ssl10Connection11DoHandshakeEPjS2_")(connection_key, NULL, NULL) == 0,
-          "the SDK permits omitted certificate output pointers");
-    uint8_t untouched = 0x7a; omitted_size = omitted_count = 99;
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *, void *, unsigned), "nnsslConnectionDoHandshakeWithBuffer")(connection_key, &omitted_size, &omitted_count, &untouched, 0) == 0 && !omitted_size && !omitted_count && untouched == 0x7a,
-          "a zero-capacity certificate buffer follows the SDK's handshake-only branch without writing it");
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *, void *, unsigned), "_ZN2nn3ssl10Connection11DoHandshakeEPjS2_Pcj")(connection_key, &omitted_size, &omitted_count, NULL, 8192) == 0 && !omitted_size && !omitted_count,
-          "a null explicit certificate buffer also selects handshake-only semantics");
-    unsigned state = 0, size = 0; uint8_t selected[16] = {0};
-    CHECK(H(uint32_t (*)(void *, unsigned *, uint8_t *, unsigned *, unsigned), "nnsslConnectionGetNextAlpnProto")(connection_key, &state, selected, &size, sizeof selected) == 0 && state == 1 && size == 8 && !memcmp(selected, "http/1.1", 8), "native ALPN reports the server selection rather than the client's first choice");
-    char cipher[72]; CHECK(H(uint32_t (*)(void *, void *), "_ZN2nn3ssl10Connection13GetCipherInfoEPNS1_10CipherInfoE")(connection_key, cipher) == 0 && !strcmp(cipher + 64, "TLSv1.2"), "actual negotiated TLS version reported");
-    unsigned wanted = 1, ready = 99; uint64_t start = milliseconds();
-    CHECK(H(Poll, "nnsslConnectionPoll")(connection_key, &ready, &wanted, 10) == 0 && ready == 0 && milliseconds() - start >= 8, "TLS poll honors the full finite timeout");
-    char bytes[64] = {0}; int n = 99; uint32_t result = H(Read, "nnsslConnectionRead")(connection_key, bytes, &n, sizeof bytes);
-    CHECK(result == DM_SSL_WOULD_BLOCK && n == 0, "nonblocking TLS read exposes proper WouldBlock result");
-    CHECK(read_some(bytes, &n, 5, true) == 0 && n == 5 && !memcmp(bytes, "HELLO", 5), "TLS peek decrypts without consuming");
-    int pending = 0; CHECK(H(uint32_t (*)(void *, int *), "nnsslConnectionPending")(connection_key, &pending) == 0 && pending >= 5, "peek data included in pending");
-    CHECK(read_some(bytes, &n, 5, false) == 0 && n == 5 && !memcmp(bytes, "HELLO", 5), "TLS read consumes peeked data exactly once");
-    n = 0; CHECK(H(Write, "nnsslConnectionWrite")(connection_key, "ECHO", &n, 4) == 0 && n == 4, "actual TLS write");
-    unsigned total = 0;
-    while (total < 4) { n = 0; result = read_some(bytes + total, &n, 4 - total, false); if (result || n <= 0) break; total += (unsigned)n; }
-    CHECK(total == 4 && !memcmp(bytes, "ABCD", 4), "partial native TLS records preserve bytes");
-    uint8_t certificates[8193]; memset(certificates, 0x7a, sizeof certificates); unsigned count = 0; size = 0;
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *, void *, unsigned), "nnsslConnectionDoHandshakeWithBuffer")(connection_key, &size, &count, certificates, 8192) == 0 && size > 128 && count == 1 && certificates[8192] == 0x7a, "verified explicit-buffer C handshake signature exports leaf DER");
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *, void *, unsigned), "nnsslConnectionDoHandshakeWithBuffer")(connection_key, NULL, NULL, certificates, 8192) == 0 && certificates[8192] == 0x7a,
-          "a real certificate buffer is exported even when its metadata output pointers are omitted");
-    certificates[0] = 0x7a;
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *, void *, unsigned), "nnsslConnectionDoHandshakeWithBuffer")(connection_key, &size, &count, certificates, 1) != 0 && certificates[0] == 0x7a,
-          "a nonempty undersized certificate buffer still fails without a partial certificate write");
-    CHECK(H(uint32_t (*)(void *, void *, unsigned), "nnsslConnectionSetServerCertBuffer")(connection_key, certificates, 8192) == 0, "register server certificate buffer");
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *), "nnsslConnectionDoHandshakeWithCertBuffer")(connection_key, &size, &count) == 0 && size > 128 && count == 1, "verified three-argument WithCertBuffer uses the registered buffer");
-    CHECK(H(uint32_t (*)(void *, int, unsigned), "nnsslConnectionSetOption")(connection_key, 1, 1) == 0, "request actual server certificate chain");
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *, void *, unsigned), "nnsslConnectionDoHandshakeWithBuffer")(connection_key, &size, &count, certificates, 8192) == 0 && count >= 1 && !memcmp(certificates, "CertChMN", 8), "actual chain envelope produced");
-    struct { uint32_t size, pad; const uint8_t *data; } detail = {0};
-    CHECK(H(uint32_t (*)(void *, void *, const void *, unsigned), "nnsslConnectionGetServerCertDetail")(connection_key, &detail, certificates, 0) == 0 && detail.size > 128 && detail.data >= certificates && detail.data + detail.size <= certificates + size, "chain detail layout and offset correct");
-    CHECK(read_some(bytes, &n, sizeof bytes, false) == 0 && n == 0, "close_notify is orderly TLS EOF");
-    destroy(fd, false);
-}
-static void rejected(bool import, const char *name) {
-    int fd = create(import); hostname(name);
-    CHECK(handshake(false) != 0, import ? "wrong hostname rejected with trusted CA" : "untrusted test CA rejected");
-    uint32_t verify = 0; CHECK(H(uint32_t (*)(void *, uint32_t *), "nnsslConnectionGetVerifyCertError")(connection_key, &verify) == 0 && verify != 0, "certificate verification failure retained");
-    CHECK(H(ObjectCall, "nnsslConnectionDoHandshake")(connection_key) != 0, "failed trust cannot be bypassed by retrying after reading its error");
+    CHECK(h_nssl_CnAlpn(g_conn, alpn, sizeof alpn) == 0, "SetNextAlpnProto");
+    CHECK(handshake(1) == 0, "handshake checks the chain against the imported CA and the name");
     unsigned size = 99, count = 99;
-    CHECK(H(uint32_t (*)(void *, unsigned *, unsigned *), "nnsslConnectionDoHandshakeWithCertBuffer")(connection_key, &size, &count) != 0 && !size && !count,
-          "omitting certificate export never bypasses failed chain or hostname verification");
-    destroy(fd, false);
+    CHECK(h_nssl_CnHandshakeCerts(g_conn, &size, &count) == 0 && !size && !count, "DoHandshake(size, count) with no registered buffer exports nothing");
+    uint8_t untouched = 0x7a;
+    CHECK(h_nssl_CnHandshakeBuf(g_conn, &size, &count, (char *)&untouched, 0) == 0 && !size && untouched == 0x7a, "a zero-capacity buffer is the handshake-only overload");
+    unsigned state = 0; uint8_t chosen[16] = {0}; size = 0;
+    CHECK(h_nssl_CnGetAlpn(g_conn, &state, chosen, &size, sizeof chosen) == 0 && state == 1 && size == 8 && !memcmp(chosen, "http/1.1", 8), "the server's ALPN choice");
+    char cipher[72] = {0};
+    CHECK(h_ssl_CnCipher(g_conn, cipher) == 0 && !strcmp(cipher + 64, "TLSv1.2"), "GetCipherInfo reports the negotiated version");
+    unsigned want = 1, ready = 99; uint64_t t0 = ms_now();
+    CHECK(h_nssl_CnPoll(g_conn, &ready, &want, 10) == 0 && ready == 0 && ms_now() - t0 >= 8, "Poll waits its whole timeout with nothing to read");
+    char b[64] = {0}; int n = 99;
+    CHECK(h_nssl_CnReadN(g_conn, b, &n, sizeof b) == DM_SSL_WOULD_BLOCK && n == 0, "a non-blocking Read with nothing yet is WouldBlock");
+    atomic_store(&g_prep_count, 0);
+    CHECK(read_some(b, &n, 5, 1) == 0 && n == 5 && !memcmp(b, "HELLO", 5), "Peek decrypts without consuming");
+    CHECK(atomic_load(&g_prep_count) >= 1 && atomic_load(&g_prep_addr) == b, "Peek prepares the guest output buffer");
+    int pending = 0;
+    CHECK(h_nssl_CnPendingN(g_conn, &pending) == 0 && pending >= 5, "the peeked bytes count as pending");
+    atomic_store(&g_prep_count, 0);
+    CHECK(read_some(b, &n, 5, 0) == 0 && n == 5 && !memcmp(b, "HELLO", 5), "Read returns the peeked bytes once");
+    CHECK(atomic_load(&g_prep_count) >= 1 && atomic_load(&g_prep_addr) == b, "Read prepares the guest output buffer");
+    CHECK(say("ECHO"), "Write");
+    unsigned total = 0;
+    while (total < 4) { n = 0; if (read_some(b + total, &n, 4 - total, 0) || n <= 0) break; total += (unsigned)n; }
+    CHECK(total == 4 && !memcmp(b, "ABCD", 4), "two TLS records read back in order");
+    static uint8_t certs[8193]; memset(certs, 0x7a, sizeof certs);
+    atomic_store(&g_prep_count, 0);
+    CHECK(h_nssl_CnHandshakeBuf(g_conn, &size, &count, (char *)certs, 8192) == 0 && size > 128 && count == 1 && certs[8192] == 0x7a, "the server certificate exported into the caller's buffer");
+    CHECK(atomic_load(&g_prep_count) >= 1 && atomic_load(&g_prep_addr) == certs, "certificate export prepares the guest buffer");
+    certs[0] = 0x7a;
+    CHECK(h_nssl_CnHandshakeBuf(g_conn, &size, &count, (char *)certs, 1) != 0 && certs[0] == 0x7a, "a buffer too small fails without a partial write");
+    CHECK(h_nssl_CnCertBuf(g_conn, (char *)certs, 8192) == 0 && h_nssl_CnHandshakeCerts(g_conn, &size, &count) == 0 && size > 128 && count == 1,
+          "DoHandshake(size, count) exports into the registered buffer");
+    CHECK(h_nssl_CnOption(g_conn, 1, 1) == 0, "GetServerCertChain");
+    CHECK(h_nssl_CnHandshakeBuf(g_conn, &size, &count, (char *)certs, 8192) == 0 && count >= 1 && !memcmp(certs, "CertChMN", 8), "the chain comes in the SDK's envelope");
+    struct { uint32_t size, pad; const uint8_t *data; } detail = {0};
+    CHECK(h_nssl_CnCertDetail(g_conn, &detail, (const char *)certs, 0) == 0 && detail.size > 128 && detail.data >= certs && detail.data + detail.size <= certs + size,
+          "GetServerCertDetail points inside the envelope");
+    CHECK(read_some(b, &n, sizeof b, 0) == 0 && n == 0, "the server's close_notify is an orderly end (0 bytes)");
+    // On Darwin, poll(POLLPRI) spuriously flags EOF as POLLPRI; nn::ssl::Connection::Poll must not report Except (4) on an orderly close.
+    want = 1 | 4; ready = 99;
+    CHECK(h_nssl_CnPoll(g_conn, &ready, &want, 20) == 0 && (ready & 1) && !(ready & 4), "Poll with Except does not spuriously flag Except on orderly EOF");
+    close_tls(s, 0);
 }
-static bool scoped_policy(const char *guest, char *host, size_t capacity, const uint8_t **der, size_t *size) {
-    if (strcmp(guest, "api.console.invalid") || capacity < 10) return false;
-    memcpy(host, "localhost", 10); *der = caDer.bytes; *size = caDer.length; return true;
+
+static void client_close_notify(void) {
+    // SslVersion_Auto (1) defaults to TLS 1.2; server verifies it receives our TLS close_notify before TCP FIN on Connection::Destroy.
+    int s = open_tls_ver(1, "localhost", 1);
+    CHECK(handshake(0) == 0 && greeting(), "Auto context negotiates TLS 1.2");
+    CHECK(say("CLOS"), "ask the server to verify our close_notify");
+    close_tls(s, 0);
+    // SDK 11+ SslVersion_Auto packs an API version tag in bits 16..31 (major in 24..31, e.g. 0x03000001; plus minor in 16..23 on SDK 20.5+, e.g. 0x05010001).
+    s = open_tls_ver(1, "localhost", 0x03000001u);
+    CHECK(handshake(0) == 0 && greeting(), "SDK 14-16 tagged Auto context (0x03000001) negotiates TLS 1.2");
+    close_tls(s, 0);
+    s = open_tls_ver(1, "localhost", 0x05010001u);
+    CHECK(handshake(0) == 0 && greeting(), "SDK 20.5+ tagged Auto context (0x05010001) negotiates TLS 1.2");
+    close_tls(s, 0);
 }
-static void scoped(void) {
-    dm_ssl_set_peer_policy(scoped_policy); int fd = create(false); hostname("api.console.invalid");
-    CHECK(handshake(false) == 0, "explicit host policy rewrites SNI and scopes a copied DER CA"); destroy(fd, false);
-    rejected(false, "outside.invalid"); dm_ssl_set_peer_policy(NULL);
+
+static void ip_literal_san(void) {
+    // IP literal in SetHostName: SecPolicy validates IP SAN 127.0.0.1 while SNI is omitted per RFC 6066.
+    int s = open_tls(1, "127.0.0.1");
+    CHECK(handshake(0) == 0 && greeting(), "IP literal hostname validates against IP SAN without sending SNI");
+    close_tls(s, 0);
 }
+
+static void session_resumption(void) {
+    memset(g_ctx, 0xa5, sizeof g_ctx); memset(g_conn, 0x5a, sizeof g_conn);
+    uint64_t pki_id = 0;
+    CHECK(h_nssl_CtxCreate(g_ctx, 32) == 0, "resumption context");
+    CHECK(h_ssl_ImpSrv(g_ctx, &pki_id, g_ca_pem.bytes, (unsigned)g_ca_pem.length, 1) == 0 && pki_id, "import CA for resumption");
+
+    // First connection establishes and caches a TLS session
+    int s1 = connected(1);
+    CHECK(h_nssl_CnCreate(g_conn, g_ctx) == 0 && h_nssl_CnSock(g_conn, s1) == 0 && h_nssl_CnHost(g_conn, "localhost", 10) == 0, "first session conn");
+    CHECK(h_nssl_CnCache(g_conn, 2) == 0, "SetSessionCacheMode(2) tickets");
+    CHECK(handshake(0) == 0 && greeting(), "first handshake succeeds");
+    CHECK(h_nssl_CnDestroy(g_conn) == 0, "destroy first conn");
+
+    // Second connection in the same context resumes and re-verifies against the imported CA
+    int s2 = connected(1);
+    CHECK(h_nssl_CnCreate(g_conn, g_ctx) == 0 && h_nssl_CnSock(g_conn, s2) == 0 && h_nssl_CnHost(g_conn, "localhost", 10) == 0, "second session conn");
+    CHECK(h_nssl_CnCache(g_conn, 2) == 0, "SetSessionCacheMode(2) on second conn");
+    CHECK(handshake(0) == 0 && greeting(), "resumed handshake re-verifies and succeeds while CA is imported");
+    CHECK(h_nssl_CnDestroy(g_conn) == 0, "destroy second conn");
+
+    // After removing the CA from the context, a third connection (even if resumed) must fail trust re-verification
+    CHECK(h_ssl_CtxRemovePki(g_ctx, pki_id) == 0, "RemovePki drops test CA");
+    int s3 = connected(1);
+    CHECK(h_nssl_CnCreate(g_conn, g_ctx) == 0 && h_nssl_CnSock(g_conn, s3) == 0 && h_nssl_CnHost(g_conn, "localhost", 10) == 0, "third session conn");
+    CHECK(h_nssl_CnCache(g_conn, 2) == 0, "SetSessionCacheMode(2) on third conn");
+    CHECK(handshake(0) != 0, "resumed handshake is rejected after RemovePki");
+    CHECK(h_nssl_CnDestroy(g_conn) == 0 && h_ssl_CtxDestroy(g_ctx) == 0, "cleanup resumption context");
+}
+
+static void rejected(int import_ca, const char *host, const char *what) {
+    int s = open_tls(import_ca, host);
+    CHECK(handshake(0) != 0, what);
+    uint32_t verify = 0;
+    CHECK(h_nssl_CnVerifyErr(g_conn, &verify) == 0 && verify != 0, "GetVerifyCertError keeps the failure");
+    CHECK(h_nssl_CnHandshake(g_conn) != 0, "a second DoHandshake does not get past a rejected certificate");
+    unsigned size = 99, count = 99;
+    CHECK(h_nssl_CnHandshakeCerts(g_conn, &size, &count) != 0 && !size && !count, "nor does the certificate-export overload");
+    close_tls(s, 0);
+}
+
 static void ownership(void) {
-    int fd = create(false); CHECK(dm_net_close(fd) == 0, "application closes its original while TLS retains a duplicate");
-    int reused = dm_net_socket(2, 2, 17); CHECK(reused == fd, "guest descriptor slot reused"); destroy(fd, true);
-    Address a; unsigned n = sizeof a; CHECK(dm_net_name(reused, &a, &n, 0) == 0, "TLS destroy generation guard preserves the reused guest descriptor"); dm_net_close(reused);
-    CHECK(H(ContextCreate, "nnsslContextCreate")(context_key, 32) == 0 && H(ConnectionCreate, "nnsslConnectionCreate")(connection_key, context_key) == 0, "second ownership context");
-    CHECK(H(uint32_t (*)(void *, int, unsigned), "nnsslConnectionSetOption")(connection_key, 0, 1) == 0, "DoNotCloseSocket configured before attachment");
-    fd = dm_net_socket(2, 1, 6); Address address = {16, 2, htons(port), htonl(0x7f000001), {0}};
-    CHECK(dm_net_connect(fd, &address, sizeof address) == 0 && H(uint32_t (*)(void *, int), "nnsslConnectionSetSocketDescriptor")(connection_key, fd) == 0, "attach independently owned connection");
-    CHECK(H(ObjectCall, "nnsslConnectionDestroy")(connection_key) == 0, "destroy DoNotCloseSocket connection"); n = sizeof a;
-    CHECK(dm_net_name(fd, &a, &n, 0) == 0, "explicit DoNotCloseSocket preserves the original"); dm_net_close(fd); H(ObjectCall, "nnsslContextDestroy")(context_key);
-    CHECK(H(ContextCreate, "nnsslContextCreate")(context_key, 32) == 0 && H(ConnectionCreate, "nnsslConnectionCreate")(connection_key, context_key) == 0, "stream-only adapter context");
-    fd = dm_net_socket(2, 2, 17); CHECK(fd >= 0 && dm_net_connect(fd, &address, sizeof address) == 0, "native UDP socket is actually connected");
-    CHECK(H(uint32_t (*)(void *, int), "nnsslConnectionSetSocketDescriptor")(connection_key, fd) == DM_SSL_BAD_SOCKET, "stream TLS rejects connected UDP before taking ownership");
-    CHECK(H(ObjectCall, "nnsslConnectionDestroy")(connection_key) == 0, "rejected datagram connection destroys safely"); n = sizeof a;
-    CHECK(dm_net_name(fd, &a, &n, 0) == 0, "failed socket attachment leaves the caller's datagram open"); dm_net_close(fd); H(ObjectCall, "nnsslContextDestroy")(context_key);
+    int s = open_tls(0, NULL);
+    CHECK(h_sk_Close(s) == 0, "the game closes its socket while TLS holds a duplicate");
+    int reused = h_sk_Socket(2, 2, 0);
+    CHECK(reused == s, "the guest descriptor is reused");
+    close_tls(s, 1);
+    CHECK(socket_open(reused), "Destroy leaves the reused descriptor alone (its generation differs)");
+    h_sk_Close(reused);
+    CHECK(h_nssl_CtxCreate(g_ctx, 32) == 0 && h_nssl_CnCreate(g_conn, g_ctx) == 0, "second context and connection");
+    CHECK(h_nssl_CnOption(g_conn, 0, 1) == 0, "DoNotCloseSocket before the socket is set");
+    s = connected(1);
+    CHECK(h_nssl_CnSock(g_conn, s) == 0 && h_nssl_CnDestroy(g_conn) == 0 && socket_open(s), "with DoNotCloseSocket, Destroy leaves the game's socket open");
+    h_sk_Close(s); h_nssl_CtxDestroy(g_ctx);
+    CHECK(h_nssl_CtxCreate(g_ctx, 32) == 0 && h_nssl_CnCreate(g_conn, g_ctx) == 0, "third context and connection");
+    s = connected(2);
+    g_game_errno = 77;
+    CHECK(s >= 0 && h_nssl_CnSock(g_conn, s) == DM_SSL_BAD_SOCKET, "a connected UDP socket is refused");
+    CHECK(h_nssl_CnSock(g_conn, 999) == DM_SSL_BAD_SOCKET && h_nssl_CnSock(g_conn, 3) == DM_SSL_BAD_SOCKET, "so are descriptors that are not the transport's");
+    CHECK(g_game_errno == 77, "refused SetSocketDescriptor never clobbers guest errno");
+    CHECK(h_nssl_CnDestroy(g_conn) == 0 && socket_open(s), "a refused socket stays the game's");
+    h_sk_Close(s); h_nssl_CtxDestroy(g_ctx);
 }
-static void abrupt(void) {
-    int fd = create(true); hostname("localhost"); CHECK(handshake(false) == 0, "abrupt-close test handshake");
-    char bytes[16]; int n = 0; CHECK(read_some(bytes, &n, 5, false) == 0 && n == 5, "abrupt-close greeting");
-    CHECK(H(Write, "nnsslConnectionWrite")(connection_key, "ABRT", &n, 4) == 0 && n == 4, "request abrupt TCP close from the test server");
-    CHECK(read_some(bytes, &n, sizeof bytes, false) != 0 && n == 0, "raw TCP EOF without close_notify is a TLS truncation error"); destroy(fd, false);
+
+static void lifecycle_and_finalize(void) {
+    // Connection::~Connection cleans up an un-Destroyed connection so its address can be reused
+    int s = open_tls(0, "localhost");
+    h_ssl_CnD1(g_conn);
+    CHECK(!socket_open(s), "Connection::~Connection tears down and closes the guest socket");
+    CHECK(h_nssl_CnCreate(g_conn, g_ctx) == 0, "reusing the connection address succeeds after ~Connection");
+    CHECK(h_nssl_CnDestroy(g_conn) == 0 && h_ssl_CtxDestroy(g_ctx) == 0, "cleanup after ~Connection");
+
+    // nn::ssl::Finalize releasing the last reference tears down live contexts and connections
+    CHECK(h_ssl_InitCpp() == 0, "Initialize takes ref 1");
+    CHECK(h_ssl_Initialize() == SSL_ALREADY_INITIALIZED, "second Initialize takes ref 2");
+    s = open_tls(1, "localhost");
+    CHECK(h_ssl_Finalize() == 0, "first Finalize releases ref 2 without tearing down");
+    uint64_t id = 0;
+    CHECK(h_ssl_CnId(g_conn, &id) == 0 && id != 0 && socket_open(s), "connection stays alive while a reference remains");
+    CHECK(h_ssl_FinCpp() == 0, "last Finalize calls dm_ssl_finalize and tears down");
+    CHECK(!socket_open(s), "last Finalize closes the live connection's guest socket");
+    CHECK(h_ssl_CnId(g_conn, &id) == 0 && id == 0, "connection entry is gone after last Finalize");
+    CHECK(h_ssl_CtxId(g_ctx, &id) == 0 && id == 0, "context entry is gone after last Finalize");
+    CHECK(h_ssl_FinCpp() == SSL_NOT_INITIALIZED, "extra Finalize reports NotInitialized");
+    CHECK(h_nssl_CtxCreate(g_ctx, 32) == 0 && h_ssl_CtxDestroy(g_ctx) == 0, "context address can be reused after Finalize");
 }
-typedef struct { int result; } BlockedRead;
-static void *blocked_reader(void *opaque) {
-    BlockedRead *call = opaque; char byte;
-    call->result = H(int (*)(void *, char *, unsigned), "_ZN2nn3ssl10Connection4ReadEPcj")(connection_key, &byte, 1);
-    return NULL;
+
+static void truncated(void) {
+    int s = open_tls(1, "localhost");
+    CHECK(handshake(0) == 0 && greeting(), "handshake and greeting");
+    CHECK(say("ABRT"), "ask the server to drop TCP without close_notify");
+    char b[16]; int n = 0;
+    CHECK(read_some(b, &n, sizeof b, 0) != 0 && n == 0, "a TCP end without close_notify is an error, not an end of stream");
+    close_tls(s, 0);
 }
-static void concurrent_destroy(void) {
-    int fd = create(true); hostname("localhost"); CHECK(handshake(false) == 0, "concurrent close handshake");
-    char bytes[8]; int n = 0; CHECK(read_some(bytes, &n, 5, false) == 0 && n == 5, "concurrent close greeting");
-    CHECK(H(int (*)(void *, const char *, unsigned), "_ZN2nn3ssl10Connection5WriteEPKcj")(connection_key, "WAIT", 4) == 4, "scalar C++ Write returns the real byte count");
-    BlockedRead call = {0}; pthread_t thread; CHECK(pthread_create(&thread, NULL, blocked_reader, &call) == 0, "start actual blocking TLS read");
-    struct timespec pause = {0, 30000000}; nanosleep(&pause, NULL); uint64_t start = milliseconds();
-    CHECK(H(ObjectCall, "nnsslConnectionDestroy")(connection_key) == 0, "destroy can cancel a connection while its TLS read owns it");
-    int reused = dm_net_socket(2, 2, 17); CHECK(reused == fd, "original slot reused while old read exits");
-    CHECK(pthread_join(thread, NULL) == 0 && call.result == -1 && milliseconds() - start < 1000, "scalar C++ Read exits on close without using the reused slot");
-    Address a; unsigned length = sizeof a; CHECK(dm_net_name(reused, &a, &length, 0) == 0, "old TLS operation leaves the reused descriptor intact"); dm_net_close(reused);
-    CHECK(H(ObjectCall, "nnsslContextDestroy")(context_key) == 0, "context released after canceled operation");
+
+static void *blocked_read(void *p) { char c; *(int *)p = h_ssl_CnRead(g_conn, &c, 1); return NULL; }
+static void destroy_while_reading(void) {
+    int s = open_tls(1, "localhost");
+    CHECK(handshake(0) == 0 && greeting(), "handshake and greeting");
+    CHECK(h_ssl_CnWrite(g_conn, "WAIT", 4) == 4, "the scalar Write returns the byte count");
+    int result = 0; pthread_t t; pthread_create(&t, NULL, blocked_read, &result);
+    struct timespec pause = {0, 30000000}; nanosleep(&pause, NULL);
+    // Lock-free accessors must return immediately even while another thread is blocked in Read
+    int got_fd = -1; uint32_t last = 99;
+    CHECK(h_nssl_CnGetSock(g_conn, &got_fd) == 0 && got_fd == s, "GetSocketDescriptor succeeds while Read blocks");
+    CHECK(h_ssl_CnLastErr(g_conn, &last) == 0, "GetLastError succeeds while Read blocks");
+    uint64_t t0 = ms_now();
+    CHECK(h_nssl_CnDestroy(g_conn) == 0, "Destroy while another thread blocks in Read");
+    int reused = h_sk_Socket(2, 2, 0);
+    CHECK(reused == s, "the slot is reused at once");
+    pthread_join(t, NULL);
+    CHECK(result == -1 && ms_now() - t0 < 1000, "the blocked Read ends with -1 within a wait slice");
+    CHECK(socket_open(reused), "and does not touch the reused descriptor");
+    h_sk_Close(reused); CHECK(h_nssl_CtxDestroy(g_ctx) == 0, "context destroy");
 }
-static void mutual_authentication(void) {
-    if (@available(macOS 15.0, iOS 18.0, *)) {
-        int fd = create(true); uint64_t identifier = 0;
-        typedef uint32_t (*ImportClient)(void *, uint64_t *, const char *, const char *, unsigned, unsigned);
-        ImportClient import = H(ImportClient, "_ZN2nn3ssl7Context15ImportClientPkiEPmPKcS4_jj");
-        CHECK(import(context_key, NULL, clientPki.bytes, "test-only", (unsigned)clientPki.length, 9) == DM_SSL_BAD_POINTER, "PKCS12 import requires its public output ID pointer");
-        CHECK(import(context_key, &identifier, clientPki.bytes, "incorrect", (unsigned)clientPki.length, 9) != 0, "PKCS12 rejects a wrong test password");
-        CHECK(import(context_key, &identifier, clientPki.bytes, "test-only", (unsigned)clientPki.length, 9) == 0 && identifier, "test client identity imported only into memory");
-        hostname("localhost"); CHECK(handshake(false) == 0, "mutual TLS client identity handshake");
-        char bytes[8]; int n = 0;
-        CHECK(read_some(bytes, &n, 5, false) == 0 && n == 5, "mutual TLS greeting");
-        CHECK(H(Write, "nnsslConnectionWrite")(connection_key, "MTLS", &n, 4) == 0 && n == 4, "request peer-observed certificate evidence");
-        CHECK(read_some(bytes, &n, 4, false) == 0 && n == 4 && !memcmp(bytes, "CERT", 4), "server verified the real client certificate and private-key proof");
-        CHECK(H(uint32_t (*)(void *, uint64_t), "_ZN2nn3ssl7Context9RemovePkiEm")(context_key, identifier) == 0, "imported client identity can be removed");
-        destroy(fd, false);
+
+static void backpressure(int nonblock) {
+    int s = open_tls(1, "localhost");
+    CHECK(handshake(nonblock) == 0, "handshake");
+    int small = 4096; CHECK(h_sk_SetSockOpt(s, 0xffff, 0x1001, &small, sizeof small) == 0, "a small TCP send buffer");
+    CHECK(greeting() && say("BULK"), "the server starts reading late");
+    unsigned size = 2 * 1024 * 1024, at = 0, blocked = 0; uint8_t *data = malloc(size);
+    for (unsigned i = 0; i < size; i++) data[i] = (uint8_t)(i % 251);
+    uint64_t deadline = ms_now() + 8000;
+    while (at < size && ms_now() < deadline) {
+        int n = 0; uint32_t r = h_nssl_CnWriteN(g_conn, (const char *)data + at, &n, size - at);
+        if (r == DM_SSL_WOULD_BLOCK) { blocked++; if (n) break; unsigned want = 2, ready = 0; h_nssl_CnPoll(g_conn, &ready, &want, 100); }
+        else if (r || n <= 0 || (unsigned)n > size - at) break;
+        else at += (unsigned)n;
     }
+    CHECK(at == size && (!nonblock || blocked > 0), nonblock ? "non-blocking writes resume after WouldBlock" : "blocking writes wait for the socket");
+    char b[8]; int n = 0;
+    CHECK(read_some(b, &n, 4, 0) == 0 && n == 4 && !memcmp(b, "GOOD", 4), "the server got every byte once, the last cached record included");
+    free(data); close_tls(s, 0);
 }
-static void backpressure(bool nonblock) {
-    int fd = create(true); hostname("localhost"); CHECK(handshake(nonblock) == 0, "backpressure handshake");
-    int small = 4096; unsigned option_size = sizeof small; CHECK(dm_net_sockopt(fd, 0xffff, 0x1001, &small, &option_size, 1) == 0, "constrain the actual TCP send buffer");
-    char greeting[8]; int n = 0; CHECK(read_some(greeting, &n, 5, false) == 0 && n == 5, "backpressure greeting");
-    CHECK(H(Write, "nnsslConnectionWrite")(connection_key, "BULK", &n, 4) == 0 && n == 4, "begin delayed native server read");
-    unsigned size = 2 * 1024 * 1024, position = 0, blocked = 0; uint8_t *data = malloc(size); for (unsigned i = 0; i < size; i++) data[i] = i % 251;
-    uint64_t deadline = milliseconds() + 8000;
-    while (position < size && milliseconds() < deadline) {
-        n = 0; uint32_t result = H(Write, "nnsslConnectionWrite")(connection_key, data + position, &n, size - position);
-        if (result == DM_SSL_WOULD_BLOCK) { blocked++; if (n) break; unsigned wanted = 2, ready = 0; H(Poll, "nnsslConnectionPoll")(connection_key, &ready, &wanted, 100); }
-        else if (result || n <= 0 || (unsigned)n > size - position) break;
-        else position += (unsigned)n;
-    }
-    CHECK(position == size && (!nonblock || blocked > 0), "TLS writes resume under native backpressure in the selected I/O mode");
-    CHECK(read_some(greeting, &n, 4, false) == 0 && n == 4 && !memcmp(greeting, "GOOD", 4), "server receives every byte once, including the last cached TLS record");
-    free(data); destroy(fd, false);
+
+static void timeout(void) {
+    int s = open_tls(1, "localhost");
+    CHECK(handshake(0) == 0 && greeting() && say("WAIT"), "the server goes quiet");
+    CHECK(h_ssl_CnTimeout(g_conn, 30) == 0, "SetIoTimeout 30 ms");
+    char b[8]; int n = 0; uint64_t t0 = ms_now(); int waits = atomic_load(&g_wait_entries);
+    uint32_t r = h_nssl_CnReadN(g_conn, b, &n, sizeof b);
+    CHECK(r == DM_SSL_TIMEOUT && n == 0 && ms_now() - t0 >= 25 && ms_now() - t0 < 1000, "a blocking Read ends at its timeout with Horizon's Timeout result");
+    CHECK(atomic_load(&g_wait_entries) > waits && atomic_load(&g_wait_depth) == 0, "it waited with the guest core released");
+    close_tls(s, 0);
 }
-static void read_timeout(void) {
-    int fd = create(true); hostname("localhost"); CHECK(handshake(false) == 0, "timeout test handshake");
-    char bytes[8]; int n = 0; CHECK(read_some(bytes, &n, 5, false) == 0 && n == 5, "timeout test greeting");
-    CHECK(H(Write, "nnsslConnectionWrite")(connection_key, "WAIT", &n, 4) == 0 && n == 4, "server deliberately waits without TLS plaintext");
-    CHECK(H(SetInt, "_ZN2nn3ssl17ConnectionPrivate12SetIoTimeoutEj")(connection_key, 30) == 0, "set the actual SDK I/O timeout");
-    uint64_t start = milliseconds(); uint32_t result = H(Read, "nnsslConnectionRead")(connection_key, bytes, &n, sizeof bytes);
-    CHECK(result == DM_SSL_TIMEOUT && n == 0 && milliseconds() - start >= 25 && milliseconds() - start < 1000, "blocking TLS read observes its real deadline and returns Horizon Timeout");
-    destroy(fd, false);
+
+static void ids_and_validation(void) {
+    uint64_t id = 7;
+    CHECK(h_ssl_CtxId(g_ctx, &id) == 0 && id == 0, "a context never created has ID 0");
+    CHECK(h_nssl_CtxCreate(g_ctx, 32) == 0 && h_ssl_CtxId(g_ctx, &id) == 0 && id, "a created context has an ID");
+    uint64_t ctx = id;
+    CHECK(h_nssl_CnCreate(g_conn, g_ctx) == 0 && h_ssl_CnId(g_conn, &id) == 0 && id && id != ctx, "a connection has its own ID");
+    CHECK(h_ssl_CnCtxId(g_conn, &id) == 0 && id == ctx, "and its context's");
+    CHECK(h_nssl_CnHost(g_conn, "bad\nhost", 8) != 0, "SetHostName rejects control characters");
+    CHECK(h_nssl_CnDestroy(g_conn) == 0 && h_ssl_CnId(g_conn, &id) == 0 && id == 0, "a destroyed connection has ID 0 again");
+    CHECK(h_nssl_CtxDestroy(g_ctx) == 0 && h_ssl_CtxId(g_ctx, &id) == 0 && id == 0, "so does a destroyed context");
+    CHECK(h_nssl_CtxCreate(g_ctx, 64) != 0, "a TLS 1.3-only context fails instead of being downgraded to 1.2");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000040u) != 0, "tagged TLS 1.3-only context still fails");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010040u) != 0, "SDK 20.5+ tagged TLS 1.3-only context still fails");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000000u) != 0, "API version tag without protocol flags is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010000u) != 0, "SDK 20.5+ API version tag without protocol flags is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x100u | 32u) != 0, "unknown protocol SslVersion bits are rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000101u) != 0, "tagged SslVersion with unknown protocol bit is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010101u) != 0, "SDK 20.5+ tagged SslVersion with unknown protocol bit is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x00000002u) != 0, "unknown low protocol bit is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "SDK 14-16 SslVersion::Auto with API version tag 3 succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "SDK 20.5+ SslVersion::Auto with major/minor tag (0x05010001) succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x01000020u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "tagged explicit TlsV12 succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0xff000001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "max 8-bit API major tag with Auto succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0xffff0001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "max 16-bit API version tag with Auto succeeds");
 }
-typedef struct { uint32_t id, status; uint64_t size; const uint8_t *data; } BuiltinInfo;
-static NSString *store_path(void) { return [systemRoot stringByAppendingPathComponent:@"0100000000000800/files/ssl_TrustedCerts.bdf"]; }
-static NSMutableData *store_fixture(uint32_t status) {
-    NSMutableData *data = [NSMutableData dataWithLength:24 + caDer.length]; uint32_t header[] = {0x546c7373, 1, 1, status, (uint32_t)caDer.length, 16};
-    memcpy(data.mutableBytes, header, sizeof header); memcpy((char *)data.mutableBytes + 24, caDer.bytes, caDer.length); return data;
+
+static int offline_checks(const char *label, int lan, NSData *client_pki) {
+    if (lan) setenv("DM_NETWORK", "lan", 1);
+    else unsetenv("DM_NETWORK");
+    CHECK(lan ? (dm_net_enabled() && !dm_net_online_enabled()) : !dm_net_enabled(), lan ? "DM_NETWORK=lan keeps TLS offline" : "no DM_NETWORK: offline");
+    uint64_t id = 7; uint32_t r = 7; int n = 7; char b[4];
+    CHECK(h_ssl_Initialize() == RES_OK, "initialize the local SSL service");
+    CHECK(h_ssl_CtxCreate(g_ctx, 32) == RES_OK, "create a context without network access");
+    uint64_t cpp_id = 0;
+    CHECK(h_ssl_CtxId(g_ctx, &cpp_id) == RES_OK && cpp_id && h_nssl_CtxId(g_ctx, &id) == RES_OK && id == cpp_id, "both interfaces report the same live context ID");
+    uint64_t pki = 0;
+    CHECK(h_ssl_ImpSrv(g_ctx, &pki, g_ca_pem.bytes, (unsigned)g_ca_pem.length, 1) == RES_OK && pki, "register a valid CA locally");
+    CHECK(h_ssl_CtxRemovePki(g_ctx, pki) == RES_OK, "remove the certificate registration");
+    CHECK(h_ssl_CtxRemovePki(g_ctx, pki) == RES_FAIL, "the removed certificate ID is invalid");
+    id = 7; CHECK(h_ssl_ImpSrv(g_ctx, &id, "x", 1, 1) == RES_FAIL && id == 0, "reject malformed certificates");
+    const char *password = "nxnative-test";
+    unsigned client_size = (unsigned)client_pki.length, password_size = (unsigned)strlen(password);
+    id = 7; CHECK(h_ssl_ImpCli(g_ctx, &id, client_pki.bytes, "wrong", client_size, 5) == RES_FAIL && id == 0, "reject a wrong PKCS#12 password");
+    uint64_t client_id = 0;
+    CHECK(h_ssl_ImpCli(g_ctx, &client_id, client_pki.bytes, password, client_size, password_size) == RES_OK && client_id, "register a client identity in memory");
+    CHECK(h_ssl_ImpCli(g_ctx, &id, client_pki.bytes, password, client_size, password_size) == RES_FAIL && id == 0, "a context holds one client identity");
+    CHECK(h_ssl_CtxRemovePki(g_ctx, client_id) == RES_OK, "remove the client identity");
+    CHECK(h_ssl_CtxRemovePki(g_ctx, client_id) == RES_FAIL, "the removed client identity ID is invalid");
+    CHECK(h_ssl_ImpCli(g_ctx, NULL, client_pki.bytes, password, client_size, password_size) == RES_OK, "a client identity has an optional output ID");
+    CHECK(h_ssl_CnCreate(g_conn, g_ctx) == RES_FAIL && h_nssl_CnCreate(g_conn, g_ctx) == RES_FAIL, "Connection::Create fails, as before");
+    CHECK(h_ssl_CnRead(g_conn, b, 4) == -1 && h_ssl_CnWrite(g_conn, b, 4) == -1, "the scalar Read / Write return -1, as before");
+    CHECK(h_ssl_CnLastErr(g_conn, &r) == RES_FAIL && r == RES_FAIL, "GetLastError writes and returns the cut result, as before");
+    CHECK(h_ssl_CnPeek(g_conn, b, &n, 4) == RES_FAIL && n == 0, "Peek fails with 0 bytes, as before");
+    r = 7; CHECK(h_nssl_CnVerifyErr(g_conn, &r) == RES_FAIL && r == 7, "the C interface fails without writing, as before");
+    CHECK(h_nssl_CnSock(g_conn, 64) == RES_FAIL && h_nssl_CnHandshake(g_conn) == RES_FAIL, "SetSocketDescriptor / DoHandshake fail");
+    CHECK(h_ssl_CtxDestroy(g_ctx) == RES_OK && h_nssl_CtxCreate(g_ctx, 32) == RES_OK && h_nssl_CtxDestroy(g_ctx) == RES_OK, "destroy and recreate through either interface");
+    CHECK(h_ssl_CtxPrivCreate(g_ctx, 32) == RES_OK, "the private Create uses the same backend");
+    h_ssl_CtxD1(g_ctx);
+    CHECK(h_ssl_CtxId(g_ctx, &id) == RES_OK && id == 0 && h_ssl_CtxCreate(g_ctx, 32) == RES_OK, "destruction clears the context and the address can be reused");
+    CHECK(h_ssl_Finalize() == RES_OK && h_nssl_CtxId(g_ctx, &id) == RES_OK && id == 0, "the last Finalize clears live contexts offline");
+    printf("t_ssl %s: %d checks, %d failed\n", label, checks, failed);
+    return failed != 0;
 }
-static bool stand_in_ca(const uint8_t **der, size_t *size) { *der = caDer.bytes; *size = caDer.length; return true; }
-static void builtin_store(void) {
-    typedef uint32_t (*GetSize)(unsigned *, const uint32_t *, unsigned);
-    typedef uint32_t (*GetCerts)(void **, uint8_t *, unsigned, const uint32_t *, unsigned);
-    GetSize get_size = H(GetSize, "_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj");
-    GetCerts get_certs = H(GetCerts, "_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj");
-    unsetenv("DM_SYSTEM_DATA_DIR"); unsetenv("DM_SYSTEM_DIR"); unsigned size = 99; uint32_t id = 1;
-    CHECK(dm_ssl_import_server(context_key, NULL, caDer.bytes, (unsigned)caDer.length, 2) == DM_SSL_BAD_POINTER, "server certificate import requires its public output ID pointer");
-    CHECK(get_size(&size, &id, 1) != 0 && !size, "missing firmware never fabricates a built-in CA");
-    // A provider's CA stands in for a missing store (Nextendo's, hle_nextendo_routes.c): served under each ID asked for, and not once a store file exists
-    dm_ssl_set_builtin_fallback(stand_in_ca); uint32_t pair[2] = {1, 0x3e8}; unsigned one = 24 + ((caDer.length + 3) & ~(NSUInteger)3);
-    CHECK(get_size(&size, pair, 2) == 0 && size == 2 * one, "no store: the provider's CA stands in under each ID asked for");
-    uint8_t *standIn = malloc(size); void *standOut = NULL; BuiltinInfo second;
-    CHECK(get_certs(&standOut, standIn, size, pair, 2) == 0 && standOut == standIn, "stand-in certificates fit the advertised size");
-    memcpy(&second, standIn + 24, sizeof second);
-    CHECK(second.id == 0x3e8 && second.status == 1 && second.size == caDer.length && !memcmp(second.data, caDer.bytes, caDer.length), "each stand-in entry keeps the ID asked for and the provider's DER");
-    free(standIn);
-    [[NSFileManager defaultManager] createDirectoryAtPath:[store_path() stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    setenv("DM_SYSTEM_DATA_DIR", systemRoot.fileSystemRepresentation, 1); NSMutableData *fixture = store_fixture(1);
-    CHECK([fixture writeToFile:store_path() atomically:YES], "write synthetic public test CA store outside the repository");
-    CHECK(get_size(&size, &id, 1) == 0 && size == 24 + ((caDer.length + 3) & ~(NSUInteger)3), "BDF size uses the SDK's 24-byte pointer record and aligned DER");
-    id = 0x3e8; CHECK(get_size(&size, &id, 1) != 0 && !size, "with a store file the stand-in is not used: an ID it lacks fails"); id = 1; dm_ssl_set_builtin_fallback(NULL);
-    CHECK(get_size(&size, &id, 1) == 0, "store size again after the stand-in check");
-    uint8_t *buffer = malloc(size + 25); memset(buffer, 0x6b, size + 25); void *output = (void *)1;
-    CHECK(get_certs(&output, buffer, size - 1, &id, 1) != 0 && output == NULL && buffer[0] == 0x6b, "undersized certificate output writes no partial metadata");
-    CHECK(get_certs(&output, buffer, size, &id, 1) == 0 && output == buffer && buffer[size] == 0x6b, "built-in output respects caller capacity");
-    BuiltinInfo info; memcpy(&info, buffer, sizeof info);
-    CHECK(sizeof info == 24 && info.id == 1 && info.status == 1 && info.size == caDer.length && info.data == buffer + 24 && !memcmp(info.data, caDer.bytes, caDer.length), "actual built-in ID, trust status, size, pointer and DER preserved");
-    id = UINT32_MAX; unsigned all_size = 0; CHECK(get_size(&all_size, &id, 1) == 0 && all_size == size + 24, "All query reserves its real end sentinel");
-    CHECK(get_certs(&output, buffer, all_size, &id, 1) == 0, "All query exports original entries");
-    BuiltinInfo sentinel; memcpy(&sentinel, buffer + 24, sizeof sentinel);
-    CHECK(sentinel.id == UINT32_MAX && sentinel.status == UINT32_MAX && sentinel.size == 0 && sentinel.data == NULL, "All query terminates without a fake certificate");
-    id = 999; CHECK(get_size(&size, &id, 1) != 0 && !size, "unknown firmware certificate ID fails");
-    id = 1; uint32_t bad_offset = UINT32_MAX; memcpy((char *)fixture.mutableBytes + 20, &bad_offset, 4); [fixture writeToFile:store_path() atomically:YES];
-    CHECK(get_size(&size, &id, 1) != 0 && !size, "BDF entry outside file bounds rejected");
-    fixture = store_fixture(1); ((char *)fixture.mutableBytes)[24] = 0; [fixture writeToFile:store_path() atomically:YES];
-    CHECK(get_size(&size, &id, 1) != 0 && !size, "malformed DER rejected before exposing an entry");
-    fixture = store_fixture(1); ((char *)fixture.mutableBytes)[0] = 0; [fixture writeToFile:store_path() atomically:YES];
-    CHECK(get_size(&size, &id, 1) != 0 && !size, "wrong BDF magic rejected");
-    fixture = store_fixture(2); [fixture writeToFile:store_path() atomically:YES]; rejected(false, "localhost");
-    fixture = store_fixture(1); [fixture writeToFile:store_path() atomically:YES];
-    int fd = create(false); hostname("localhost"); CHECK(handshake(false) == 0, "original trusted firmware anchor applies only to the TLS context"); destroy(fd, false);
-    rejected(false, "wrong.invalid");
-    // The CertStore archive's file in DM_SYSTEM_DIR's system data layout (hle_fs.c), when DM_SYSTEM_DATA_DIR has none
-    [[NSFileManager defaultManager] removeItemAtPath:store_path() error:nil]; unsetenv("DM_SYSTEM_DATA_DIR");
-    NSString *sysdata = [systemRoot stringByAppendingPathComponent:@"sysdata/0100000000000800/ssl_TrustedCerts.bdf"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:[sysdata stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    CHECK([store_fixture(1) writeToFile:sysdata atomically:YES], "write synthetic public test CA store in the system data layout");
-    setenv("DM_SYSTEM_DIR", systemRoot.fileSystemRepresentation, 1);
-    CHECK(get_size(&size, &id, 1) == 0 && size == 24 + ((caDer.length + 3) & ~(NSUInteger)3), "store read from DM_SYSTEM_DIR/sysdata/0100000000000800");
-    free(buffer); [[NSFileManager defaultManager] removeItemAtPath:sysdata error:nil]; unsetenv("DM_SYSTEM_DIR");
-}
-static int check_real_store(const char *directory) {
-    setenv("DM_NETWORK", "lan", 1); setenv("DM_SYSTEM_DATA_DIR", directory, 1); uint32_t all = UINT32_MAX; unsigned size = 0;
-    CHECK(dm_ssl_builtin_size(&size, &all, 1) == 0 && size > 24, "real firmware certificate table parsed");
-    if (!size) return 1; uint8_t *bytes = malloc(size + 1); bytes[size] = 0xa5; void *out = NULL;
-    CHECK(dm_ssl_builtin_certificates(&out, bytes, size, &all, 1) == 0 && out == bytes && bytes[size] == 0xa5, "real firmware output fits exact advertised size");
-    unsigned count = 0, trusted_count = 0;
-    for (unsigned i = 0; i < size / 24; i++) {
-        BuiltinInfo info; memcpy(&info, bytes + i * 24, sizeof info); if (info.id == UINT32_MAX) break;
-        CHECK(info.data >= bytes && info.data <= bytes + size && info.size <= (uint64_t)(bytes + size - info.data), "real certificate pointer stays within the output allocation");
-        NSData *der = [NSData dataWithBytes:info.data length:(NSUInteger)info.size]; SecCertificateRef certificate = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der);
-        CHECK(certificate != NULL && info.status <= 3, "real firmware certificate DER and status valid"); if (certificate) CFRelease(certificate);
-        count++; trusted_count += info.status == 1;
-    }
-    printf("real firmware certificate store: %u entries, %u trusted; %d checks, %d failures\n", count, trusted_count, checks, failures); free(bytes); return failures ? 1 : 0;
-}
+
 int main(int argc, char **argv) { @autoreleasepool {
-    if (argc == 3 && !strcmp(argv[1], "--certstore")) return check_real_store(argv[2]);
-    if (argc != 6) return 2;
-    NSString *caPemPath=[NSString stringWithUTF8String:argv[1]], *caDerPath=[NSString stringWithUTF8String:argv[2]], *pkiPath=[NSString stringWithUTF8String:argv[4]];
-    if (!caPemPath || !caDerPath || !pkiPath) return 2;
-    caPem = [NSData dataWithContentsOfFile:caPemPath]; caDer = [NSData dataWithContentsOfFile:caDerPath]; port = (unsigned)strtoul(argv[3], NULL, 10);
-    clientPki = [NSData dataWithContentsOfFile:pkiPath];
-    systemRoot = [NSString stringWithUTF8String:argv[5]];
-    CHECK(caPem.length && caDer.length && clientPki.length && port, "ephemeral TLS test fixtures loaded");
-    setenv("DM_NETWORK", "offline", 1);
-    CHECK(H(uint32_t (*)(void), "nnsslInitialize")() == 0 && H(ContextCreate, "nnsslContextCreate")(context_key, 32) != 0, "offline SSL initialization compatibility without a fake TLS session");
-    setenv("DM_NETWORK", "lan", 1);
-    CHECK(H(ContextCreate, "nnsslContextCreate")(context_key, 64) != 0, "TLS1.3-only request is not silently downgraded");
-    identifier_lifecycle();
-    trusted(); rejected(false, "localhost"); rejected(true, "wrong.invalid"); scoped(); ownership(); abrupt(); concurrent_destroy(); mutual_authentication(); backpressure(true); backpressure(false); read_timeout(); builtin_store();
-    CHECK(H(uint32_t (*)(void), "nnsslFinalize")() == 0, "SSL finalization");
-    CHECK(atomic_load(&entered) > 0 && atomic_load(&entered) == atomic_load(&left) && atomic_load(&waits) > 0, "TLS blocking operations publish balanced guest contexts and yield while waiting");
-    printf("TLS hooks: %d checks, %d failures\n", checks, failures); return failures ? 1 : 0;
+    if (argc != 3 && argc != 4) { fprintf(stderr, "usage: t_ssl <ca.pem> <port> | t_ssl <ca.pem> <offline|lan> <client.p12>\n"); return 2; }
+    NSString *ca_path = [NSString stringWithUTF8String:argv[1]];
+    if (!ca_path) return 2;
+    g_ca_pem = [NSData dataWithContentsOfFile:ca_path];
+    if (!g_ca_pem.length) return 2;
+    if (argc == 4) {
+        NSString *client_path = [NSString stringWithUTF8String:argv[3]];
+        NSData *client_pki = client_path ? [NSData dataWithContentsOfFile:client_path] : nil;
+        bool lan = !strcmp(argv[2], "lan");
+        if (!client_pki.length || (!lan && strcmp(argv[2], "offline"))) return 2;
+        return offline_checks(argv[2], lan, client_pki);
+    }
+    g_port = (unsigned)strtoul(argv[2], NULL, 10);
+    if (!g_port) return 2;
+    setenv("DM_NETWORK", "online", 1);
+    CHECK(dm_net_online_enabled(), "DM_NETWORK=online");
+    ids_and_validation();
+    trusted();
+    client_close_notify();
+    ip_literal_san();
+    session_resumption();
+    rejected(0, "localhost", "the test CA is not trusted without ImportServerPki (system roots only)");
+    rejected(1, "wrong.invalid", "a trusted chain with the wrong name is rejected");
+    ownership();
+    lifecycle_and_finalize();
+    truncated();
+    destroy_while_reading();
+    backpressure(1);
+    backpressure(0);
+    timeout();
+    CHECK(atomic_load(&g_wait_entries) > 0 && atomic_load(&g_wait_depth) == 0, "blocking waits released the guest core and balanced");
+    printf("t_ssl: %d checks, %d failed\n", checks, failed);
+    return failed != 0;
 } }

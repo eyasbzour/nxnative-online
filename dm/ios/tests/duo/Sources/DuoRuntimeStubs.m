@@ -95,7 +95,6 @@ void dm_motion_clear(int player) {
 }
 
 uint32_t dm_player_npad(int player) { return player == 0 ? 0x20 : (uint32_t)player; }
-int dm_players_reported(void) { return __builtin_popcount(duo_harness_state().connected_players); }
 
 static int g_opmode;   // handheld, until a test or the in-game menu docks it
 int dm_opmode(void) { return g_opmode; }
@@ -112,14 +111,14 @@ void dm_switch2_active(int on) { (void)on; }
 s2_pad *dm_switch2_pads(void) { return NULL; }
 void dm_switch2_rumble(const dm_haptic_state *state) { (void)state; }
 
-int front_web_touch(void) { return 0; }   // no offline web page above the synthetic game
-
 int front_ios_boot_ok(void) { return 1; }
 void front_ios_boot(void) {}
 bool dm_show_launcher(void *viewController, void (*done)(void)) { (void)viewController; (void)done; return false; }
 
 uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 1; }
+uint64_t dm_gfx_capture_next(void (*cb)(void *cgimage, void *ctx), void *ctx) { if (cb) cb(NULL, ctx); return 0; }
+void dm_gfx_capture_cancel(uint64_t id) { (void)id; }
 uint64_t mtl_present_count(void) { return 0; }
 void mtl_present_edr(float potential, float live) { (void)potential; (void)live; }
 __thread _Atomic int dm_host_work;
@@ -136,6 +135,11 @@ const char *front_ios_boot_message(void) { return NULL; }
 const char *front_ios_device_check(void) { return NULL; }   // a supported GPU
 bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
 void dm_cloud_saves_env(void) {}
+unsigned dm_account_users_reload(void) { return 1; }
+int dm_account_parse_user_env(const char *value) { (void)value; return -1; }
+void dm_lan_apply_saved_peers(void) {}
+void dm_lan_discovery_start(void) {}
+void dm_lan_discovery_stop(void) {}
 int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
-void dm_host_shutdown(const char *why) { (void)why; }
 int front_web_touch(void) { return 0; }
+void dm_session_events_end_boot_failed(void) {}

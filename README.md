@@ -6,17 +6,13 @@ It is not an emulator: the game's own code runs directly on the Apple chip, with
 
 ## About this fork
 
-This fork of [seedds/nxnative](https://github.com/seedds/nxnative) follows its main branch. It adds online and local multiplayer, and more control options on the iPhone and iPad:
+This fork of [seedds/nxnative](https://github.com/seedds/nxnative) follows its main branch, with a few additions on top:
 
-- Nextendo online play. [Nextendo](https://nextendo.network) is a community service that stands in for Nintendo's servers. Build with `--nextendo`, then sign in under **Online** in the launcher. The game takes your name, country and birthday from your Nextendo account. Super Mario Bros. Wonder has been played online this way.
-- LAN and Local wireless with other devices on the same Wi-Fi network. LAN is for games with a LAN mode, and Local wireless is the Switch's local play between consoles.
-- VPN play: LAN and Local wireless with friends on other networks, when every player is on the same Tailscale, ZeroTier or NetBird network. It hasn't been tested on a device yet.
-- An Automatic network setting that turns on LAN, Local wireless and Nextendo together, so the game uses whichever one its menu asks for.
-- A touch controls editor that moves, resizes, hides and relabels each on-screen control. Controls size and opacity are settings too, and the touch gamepad can be a player of its own next to a controller.
-- Controller button mapping and a choice of Nintendo or Xbox / PlayStation A/B layout. You can quit a game by holding Home or from the in-game menu, which also turns the Performance HUD on and off.
-- Internal resolution for NVN games, from 50 to 100 %.
+- Internal resolution for NVN games that have no Render scale of their own. From 50 to 100 %, a lower value draws the game's 3D at fewer pixels, for less GPU load and heat. It has been tried on a Mac, not yet on an iPhone.
+- A/B buttons on the Mac: Nintendo, or Xbox / PlayStation with A at the bottom and B on the right, for connected controllers and raw HID gamepads.
+- A GitHub Actions workflow (`build-ipa.yml`) that builds an IPA and publishes it as a private draft release.
 
-[docs/settings.md](docs/settings.md#network) describes each setting. Nextendo online play and VPN play are also open upstream as [#2589](https://github.com/seedds/nxnative/pull/2589) and [#2744](https://github.com/seedds/nxnative/pull/2744).
+The fork's networking fixes (the game's own errno, RecvMsg and SendMsg, EventFd in the socket table, the default route's IP) went upstream in December 2026 and are part of seedds's network mode now (`DM_NETWORK=lan` and `online`). Nextendo online play is being moved onto that code and is not on main for now. [docs/settings.md](docs/settings.md#internal-resolution) describes the settings.
 
 Everything below this section is upstream's README.
 
@@ -36,6 +32,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
+- [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
@@ -43,10 +40,13 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
+- [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
+- [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md) — prologue tested
+- [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
 - [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)
 - [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)
 - [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400453019AA8001/README.md)
@@ -74,6 +74,8 @@ The games' textures are BC-compressed, which older iPhones cannot read. Switch 2
 For a game without a profile, the script writes a survey and tries a provisional build with guessed settings. That build may not start; see [Port another game](docs/development.md#port-another-game).
 
 ## How to play
+
+A minimal macOS GUI ([`gui/`](gui/README.md), prebuilt `.dmg` in [Releases](https://github.com/seedds/nxnative/releases)) is provided as a bare-minimum alternative to the command line. For a fuller library or launcher experience, see the [community front ends](#community-front-ends) above.
 
 For a Switch 2 game, follow the [Switch 2 build instructions](#switch-2-games) with a `.nup` file or a dump folder.
 

@@ -2,11 +2,9 @@
 // Not cut: the getters of Friend / Profile / FriendPresence and the constructors of Friend / Profile / UserPresence (they only read and write the game's own objects and do not go through the service).
 // Unless stated otherwise (presence and the notification queue are local and succeed), Result returns RES_FAIL; bool returns false; event pointers get a SystemEvent that is bound to a kernel event and never fires.
 #include "hle.h"
-#include "account_local.h"
-#include "nextendo_account.h"
-#include "nextendo_social.h"
 #include "net_socket.h"
-#include "friends_history.h"
+#include <pthread.h>
+#include <stdlib.h>
 
 // Notification event that never fires (GetSystemEvent-style calls return a pointer; bound on the guest thread on first use)
 static _Alignas(16) uint8_t g_ev_notify[0x100], g_ev_invite[0x100];
@@ -14,16 +12,14 @@ static void *quiet_event(uint8_t *ev) { hle_bind_system_event(ev, 0); return ev;
 
 HLE_FORCE("_ZN2nn7friends10InitializeEv", "connects to the friends service (cut)", void, h_fr_Initialize, void) {}
 // AsyncContext: no request is sent; the completion event fires immediately and the result is failure (same as hle_account.c)
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextC1Ev", "owned friends request state", void, h_fr_AcCtor, void *self) { dm_nextendo_async_construct(self); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextD1Ev", "release friends request state", void, h_fr_AcDtor, void *self) { dm_nextendo_async_destroy(self); }
-HLE_FORCE("_ZN2nn7friends12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "actual friends request completion event", Result, h_fr_AcGetEv, void *self, void *ev) {
-    uint64_t lifetime=dm_nextendo_async_lifetime(self); if (!ev || !lifetime) return RES_FAIL;
-    hle_bind_system_event(ev,0); return dm_nextendo_async_attach(self,lifetime,hle_system_event_binding(ev));
-}
-HLE_FORCE_WAIT("_ZNK2nn7friends12AsyncContext9GetResultEv", "actual friends request result", Result, h_fr_AcResult, const void *self) { return dm_nextendo_async_result((void *)self); }
+HLE_FORCE("_ZN2nn7friends12AsyncContextC1Ev", "async context creates no session (cut)", void, h_fr_AcCtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn7friends12AsyncContextD1Ev", "async context has no session to close (cut)", void, h_fr_AcDtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn7friends12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "completion event fires immediately (cut)", Result, h_fr_AcGetEv, void *self, void *ev) { (void)self; hle_signal_system_event(ev); return RES_OK; }
+HLE_FORCE("_ZNK2nn7friends12AsyncContext9GetResultEv", "async result always fails (cut)", Result, h_fr_AcResult, const void *self) { (void)self; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends12AsyncContext6CancelEv", "async context has nothing to cancel (cut)", Result, h_fr_AcCancel, void *self) { (void)self; return RES_OK; }
 // Lists / profiles / play history
-HLE_FORCE_WAIT("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "real provider friend snapshot in the verified SDK object layout", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
-    return dm_nextendo_friends_list(count,out,NULL,off,n,filt,false);
+HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", "friend list is empty (cut)", Result, h_fr_GetFriendList, int *count, void *out, int off, int n, const void *filt) {
+    (void)out; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL;
 }
 HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsureNoUid, void *ctx) { (void)ctx; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPb", "friend list unavailable (cut)", Result, h_fr_ListAvailNoUid, uint8_t *out) { if (out) *out = 0; return RES_OK; }
@@ -42,26 +38,57 @@ HLE_FORCE("_ZN2nn7friends32CheckBlockedUserListAvailabilityEPbRKNS_7account3UidE
 }
 HLE_FORCE("_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileERKNS_7account3UidEPKNS5_23NetworkServiceAccountIdEi", "profile query fails (cut)",
           Result, h_fr_GetProfileList, void *ctx, void *out, const void *uid, const void *ids, int n) { (void)ctx; (void)out; (void)uid; (void)ids; (void)n; return RES_FAIL; }
-HLE_FORCE_WAIT("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", "refresh the requested actual friend records and their application-presence fields",
-          Result, h_fr_UpdateFriendInfo, void *f, const void *uid, const uint64_t *ids, int n) { return dm_nextendo_friends_update(f,uid,ids,n); }
-// seedds's offline forms of names the Nextendo provider does not take over (issue #3177)
 HLE_FORCE("_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileEPKNS_7account23NetworkServiceAccountIdEi", "profile query fails (cut)",
           Result, h_fr_GetProfileListNoUid, void *ctx, void *out, const void *ids, int n) { (void)ctx; (void)out; (void)ids; (void)n; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", "friend info update fails (cut)",
+          Result, h_fr_UpdateFriendInfo, void *f, const void *uid, const void *ids, int n) { (void)f; (void)uid; (void)ids; (void)n; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", "friend info update fails (cut)",
           Result, h_fr_UpdateFriendInfoNoUid, void *f, const void *ids, int n) { (void)f; (void)ids; (void)n; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends6Friend6UpdateEv", "friend info update fails (cut)", Result, h_fr_FriendUpdate, void *self) { (void)self; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history is not registered (cut)",
-          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return RES_FAIL; }
-HLE_FORCE_WAIT("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "local UUID play-history key signed with the privately imported firmware keyring; no linked Nintendo NSA ID",
-          Result, h_fr_GetPHKey, void *key, const void *uid, unsigned input_flag) {
-    if (!key) return RES_FAIL;
-    if (!dm_account_uid_exists(uid)) { memset(key, 0, DM_FRIENDS_HISTORY_KEY_SIZE); return DM_FRIENDS_HISTORY_INVALID_UID; }
-    return dm_friends_history_key(key, uid, input_flag);
+// PlayHistoryRegistrationKey (0x40 bytes): u16 type 0x101, u8 key index (0-7), u8 user-ID flag, u8 local-play flag, 11 reserved bytes, 16-byte per-user UUID, 32-byte HMAC.
+// Offline it stays unavailable. In network mode, Pia builds one per local player on joining a local session and aborts the join on failure (Animal Crossing: New Horizons 3.0.3,
+// main+0x16c698, PR #871). Each distinct Uid (and the no-Uid form) gets a stable per-run random UUID with a blank HMAC; no Nintendo key material or firmware data is involved.
+static pthread_mutex_t g_ph_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { int used; uint8_t uid[16], uuid[16]; } g_ph_ids[9];
+static Result friends_fill_ph_key(void *k, const void *uid, int local) {
+    if (!dm_net_enabled() || !k) return RES_FAIL;
+    uint8_t want_uid[16] = {0}, uuid[16];
+    if (uid) memcpy(want_uid, uid, sizeof want_uid);
+    pthread_mutex_lock(&g_ph_lock);
+    int slot = -1;
+    if (!uid) {
+        slot = 0;
+    } else {
+        for (int i = 1; i < 9; i++) {
+            if (g_ph_ids[i].used && !memcmp(g_ph_ids[i].uid, want_uid, 16)) { slot = i; break; }
+            if (!g_ph_ids[i].used && slot < 0) slot = i;
+        }
+        if (slot < 0) slot = 0;
+    }
+    if (!g_ph_ids[slot].used) {
+        memcpy(g_ph_ids[slot].uid, want_uid, 16);
+        arc4random_buf(g_ph_ids[slot].uuid, sizeof g_ph_ids[slot].uuid);
+        g_ph_ids[slot].used = 1;
+    }
+    memcpy(uuid, g_ph_ids[slot].uuid, sizeof uuid);
+    pthread_mutex_unlock(&g_ph_lock);
+    uint8_t *o = k;
+    memset(o, 0, 0x40);
+    o[0] = 0x01; o[1] = 0x01;
+    o[2] = (uint8_t)(arc4random() & 7u);
+    o[3] = 0;
+    o[4] = (uint8_t)((local & 0xff) ? 1 : 0);
+    memcpy(o + 0x10, uuid, 16);
+    return RES_OK;
 }
+HLE_FORCE("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", "play history is not kept; accepted in network mode, else not registered (cut)",
+          Result, h_fr_AddPlayHistory, const void *k, const void *a, const void *b) { (void)k; (void)a; (void)b; return dm_net_enabled() ? RES_OK : RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", "play history key: built with blank HMAC in network mode, else unavailable (cut)",
+          Result, h_fr_GetPHKey, void *k, const void *uid, int local) { return friends_fill_ph_key(k, uid, local); }
 // The form without a Uid (SDK 20; Super Nintendo Entertainment System – Nintendo Classics 6.0.0 asks first thing in nnMain, main+0xc608): the SDK's own opens the friends service and
-// aborts with 0xe15 when it cannot; cut the same way as the Uid form
-HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyEb", "play history key unavailable (cut)",
-          Result, h_fr_GetPHKeyNoUid, void *k, int local) { (void)k; (void)local; return RES_FAIL; }
+// aborts with 0xe15 when it cannot; same offline/network behavior as the Uid form
+HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyEb", "play history key: built with blank HMAC in network mode, else unavailable (cut)",
+          Result, h_fr_GetPHKeyNoUid, void *k, int local) { return friends_fill_ph_key(k, NULL, local); }
 // Notification queue
 HLE_FORCE("_ZN2nn7friends17NotificationQueueC1Ev", "notification queue creates no session (cut)", void, h_fr_NqCtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7friends17NotificationQueueD1Ev", "notification queue has no session to close (cut)", void, h_fr_NqDtor, void *self) { (void)self; }
@@ -96,43 +123,13 @@ HLE_FORCE("_ZN2nn7friends33ShowMethodsOfSendingFriendRequestERKNS_7account3UidE"
 HLE_FORCE("_ZN2nn7friends18GetBlockedUserListEPiPNS_7account23NetworkServiceAccountIdERKNS2_3UidEii", "blocked user list is empty (cut)",
           Result, h_fr_GetBlocked, int *count, void *out, const void *uid, int off, int n) { (void)out; (void)uid; (void)off; (void)n; if (count) *count = 0; return RES_FAIL; }
 // Online play sessions (DRAGON QUEST XI S)
-HLE_FORCE_WAIT("_ZN2nn7friends28DeclareOpenOnlinePlaySessionERKNS_7account3UidE", "publish this user's actual online-play session", Result, h_fr_OpenSession, const void *uid) { return dm_net_nextendo_enabled()&&dm_account_uid_exists(uid)?dm_nextendo_social_publish(2,NULL,0):RES_FAIL; }
-HLE_FORCE_WAIT("_ZN2nn7friends29DeclareCloseOnlinePlaySessionERKNS_7account3UidE", "publish closure of this user's online-play session", Result, h_fr_CloseSession, const void *uid) { return dm_net_nextendo_enabled()&&dm_account_uid_exists(uid)?dm_nextendo_social_publish(1,NULL,0):RES_FAIL; }
-// Presence. Offline a user's own presence succeeds: the host accepts initialization, description and commit without publishing to the friends service, as returning
-// failure can stop a game's startup (services.md, "Friends presence is accepted offline"). In Nextendo mode they write and publish the SDK object
-HLE_FORCE_WAIT("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "offline: accepted, not published; Nextendo: initialize the SDK presence object for the selected local user", Result, h_fr_UpInit, void *self, const void *uid) { return dm_net_nextendo_enabled() ? dm_nextendo_presence_initialize(self,uid) : RES_OK; }
-HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "Nextendo on: the SDK's own setter, which only writes the presence object; offline accepted, not published", Result, h_fr_UpDesc, void *self, const char *s) { return dm_net_nextendo_enabled() ? dm_nextendo_presence_describe(self, s) : RES_OK; }
-HLE_FORCE_WAIT("_ZN2nn7friends12UserPresence6CommitEv", "Nextendo: publish the actual SDK application-presence field; offline accepted, not published", Result, h_fr_UpCommit, void *self) { return dm_net_nextendo_enabled() ? dm_nextendo_presence_commit(self) : RES_OK; }
-
-// Additional SDK service overloads use the same provider and object lifetime.
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextC2Ev", "owned friends request state", void, h_fr_AcCtor2, void *self) { dm_nextendo_async_construct(self); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextD2Ev", "release friends request state", void, h_fr_AcDtor2, void *self) { dm_nextendo_async_destroy(self); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContext9GetResultEv", "actual friends request result", Result, h_fr_AcResultMutable, void *self) { return dm_nextendo_async_result(self); }
-HLE_FORCE_WAIT("_ZNK2nn7friends12AsyncContext7HasDoneEPb", "actual friends request completion", Result, h_fr_AcHasDoneConst, void *self,uint8_t *done) { return dm_nextendo_async_done(self,done); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContext6CancelEv", "cancel a friends request without publishing a late result", Result, h_fr_AcCancel, void *self) { return dm_nextendo_async_cancel(self); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextaSEOS1_", "move friends request state and its event lifetime", void *, h_fr_AcMove,void *self,void *other) { return dm_nextendo_async_move(self,other); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextC1EOS1_", "move-construct friends request state", void, h_fr_AcMoveCtor,void *self,void *other) { dm_nextendo_async_move(self,other); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContextC2EOS1_", "move-construct friends request state", void, h_fr_AcMoveCtor2,void *self,void *other) { dm_nextendo_async_move(self,other); }
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContext4SwapERS1_", "swap owned friends request states", void, h_fr_AcSwap,void *self,void *other) { dm_nextendo_async_swap(self,other); }
-HLE_FORCE_WAIT("_ZNK2nn7friends12AsyncContextcvbEv", "whether a friends context owns an operation", unsigned, h_fr_AcValid,void *self) { return dm_nextendo_async_valid(self); }
-HLE_FORCE("_ZN2nn7friends12AsyncContextD0Ev", "release friends request state and its guest allocation", void, h_fr_AcDeletingDtor,void *self) {
-    dm_nextendo_async_destroy(self); void (*release)(void *)=(void (*)(void *))guest_sym("_ZdlPv");
-    if (release) release(self); else LOG("[RED] friends: guest operator delete unavailable for AsyncContext");
-}
-HLE_FORCE_WAIT("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdEiiRKNS0_12FriendFilterE", "real provider friend identities", Result, h_fr_GetFriendIds,int *count,void *out,int off,int n,const void *filter) { return dm_nextendo_friends_list(count,out,NULL,off,n,filter,true); }
-HLE_FORCE_WAIT("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdERKNS2_3UidEiiRKNS0_12FriendFilterE", "real provider friend identities for the selected local user", Result, h_fr_GetFriendIdsUid,int *count,void *out,const void *uid,int off,int n,const void *filter) { return dm_nextendo_friends_list(count,out,uid,off,n,filter,true); }
-HLE_FORCE_WAIT("_ZN2nn7friends12UserPresence10InitializeEv", "offline: accepted, not published; Nextendo: initialize the SDK presence object for the open local user", Result, h_fr_UpInitOpen,void *self) { return dm_net_nextendo_enabled() ? dm_nextendo_presence_initialize(self,NULL) : RES_OK; }
-
-HLE_FORCE_WAIT("_ZN2nn7friends12AsyncContext7HasDoneEPb", "actual friends request completion", Result, h_fr_AcHasDone, void *self,uint8_t *done) { return dm_nextendo_async_done(self,done); }
-
-HLE_FORCE_WAIT("_ZN2nn7friends27CheckFriendListAvailabilityEPbRKNS_7account3UidE", "availability follows the real provider friend snapshot", Result, h_fr_ListAvail, uint8_t *out,const void *uid) { return dm_nextendo_friends_available(out,uid); }
-
-HLE_FORCE_WAIT("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextERKNS_7account3UidE", "fetch the actual friend snapshot and publish its completion result", Result, h_fr_ListEnsure,void *ctx,const void *uid) {
-    if (!dm_account_uid_exists(uid)) return RES_FAIL;
-    return dm_nextendo_async_execute(ctx,dm_nextendo_friends_ensure,uid);
-}
-
-HLE_FORCE_WAIT("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE", "real provider friend snapshot for the selected local user", Result, h_fr_GetFriendListUid, int *count,void *out,const void *uid,int off,int n,const void *filter) { return dm_nextendo_friends_list(count,out,uid,off,n,filter,false); }
-// seedds's offline forms of names the Nextendo provider does not take over (issue #3177)
+HLE_FORCE("_ZN2nn7friends28DeclareOpenOnlinePlaySessionERKNS_7account3UidE", "online play session unavailable (cut)", Result, h_fr_OpenSession, const void *uid) { (void)uid; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends28DeclareOpenOnlinePlaySessionEv", "online play session unavailable (cut)", Result, h_fr_OpenSessionNoUid, void) { return RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends29DeclareCloseOnlinePlaySessionERKNS_7account3UidE", "online play session unavailable (cut)", Result, h_fr_CloseSession, const void *uid) { (void)uid; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends29DeclareCloseOnlinePlaySessionEv", "online play session unavailable (cut)", Result, h_fr_CloseSessionNoUid, void) { return RES_FAIL; }
+// A user's own presence succeeds offline. The host accepts initialization, description and commit without publishing to the friends service.
+// Returning failure here can stop a game's startup; see services.md, "Friends presence is accepted offline".
+HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", "presence accepted, not published (cut)", Result, h_fr_UpInit, void *self, const void *uid) { (void)self; (void)uid; return RES_OK; }
+HLE_FORCE("_ZN2nn7friends12UserPresence10InitializeEv", "presence accepted, not published (cut)", Result, h_fr_UpInitNoUid, void *self) { (void)self; return RES_OK; }
+HLE_FORCE("_ZN2nn7friends12UserPresence14SetDescriptionEPKc", "presence accepted, not published (cut)", Result, h_fr_UpDesc, void *self, const char *s) { (void)self; (void)s; return RES_OK; }
+HLE_FORCE("_ZN2nn7friends12UserPresence6CommitEv", "presence accepted, not published (cut)", Result, h_fr_UpCommit, void *self) { (void)self; return RES_OK; }

@@ -5,11 +5,9 @@
 #include <mach-o/getsect.h>
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_signal_system_event(void *g) { (void)g; }
-// the local user here (t_nextendo_off.c has the offline Nextendo provider); the presence and key checks below use another Uid
-static const uint8_t k_local[16] = {2};
-int dm_account_uid_exists(const void *uid) { return uid && !memcmp(uid, k_local, sizeof k_local); }
 extern const struct mach_header_64 _mh_execute_header;
-static int checks, fails;
+static int checks, fails, g_net_on;
+int dm_net_enabled(void) { return g_net_on; }
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
 static void *hook(const char *name) {
     unsigned long bytes = 0;
@@ -22,32 +20,6 @@ static void *hook(const char *name) {
     CHECK(count == 1 && fn, name);
     return count == 1 ? fn : NULL;
 }
-static void check_friend_ids(void) {   // seedds's t_server_environment checks: the provider answers them offline as the cut there did
-    Result (*ids)(int *, void *, int, int, const void *) = hook("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdEiiRKNS0_12FriendFilterE") ? h_fr_GetFriendIds : NULL;
-    Result (*ids_uid)(int *, void *, const void *, int, int, const void *) = hook("_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdERKNS2_3UidEiiRKNS0_12FriendFilterE") ? h_fr_GetFriendIdsUid : NULL;
-    const uint64_t before[] = {0x123456789abcdef0, 0xfedcba9876543210};
-    uint64_t output[2];
-    uint8_t uid[16] = {1}, filter[32] = {0};
-    if (ids) {
-        int count = 7;
-        memcpy(output, before, sizeof output);
-        CHECK(ids(&count, output, 2, 2, filter) == RES_FAIL, "friend IDs without Uid remain unavailable offline");
-        CHECK(count == 0, "unavailable ID list reports zero entries");
-        CHECK(!memcmp(output, before, sizeof output), "unavailable ID list leaves client storage untouched");
-        count = 7;
-        CHECK(ids(&count, NULL, 0, 0, filter) == RES_FAIL && count == 0, "zero-capacity ID query remains empty");
-    }
-    if (ids_uid) {
-        int count = 7;
-        memcpy(output, before, sizeof output);
-        CHECK(ids_uid(&count, output, uid, 2, 2, filter) == RES_FAIL, "friend IDs with Uid remain unavailable offline");
-        CHECK(count == 0, "unavailable per-user ID list reports zero entries");
-        CHECK(!memcmp(output, before, sizeof output), "unavailable per-user ID list leaves client storage untouched");
-        count = 7;
-        CHECK(ids_uid(&count, NULL, uid, 0, 0, filter) == RES_FAIL && count == 0, "zero-capacity per-user query remains empty");
-    }
-}
-
 int main(void) {
     uint8_t presence[0x100] = {0}, uid[16] = {1};
     CHECK(h_fr_UpInit(presence, uid) == RES_OK, "UserPresence::Initialize succeeds");
@@ -58,32 +30,51 @@ int main(void) {
     CHECK(h_fr_NqPop(presence, info) != RES_OK, "NotificationQueue::Pop finds no notification");
     CHECK(h_fr_OpenSession(uid) == RES_FAIL, "DeclareOpenOnlinePlaySession still fails");
     // Resolve the actual takeovers: a missing or misspelled overload would run the SDK's friends client instead (PR #2162, issue #3177).
-    // The Uid form is a wait entry (HLE_FORCE_WAIT): its table function is the gate into entry.S, which only a guest thread may enter, so the check calls the hook itself
-    Result (*key_uid)(void *, const void *, unsigned) = hook("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb") ? h_fr_GetPHKey : NULL;
+    Result (*key_uid)(void *, const void *, int) = hook("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb");
     Result (*key_no_uid)(void *, int) = hook("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyEb");
+    Result (*add_ph)(const void *, const void *, const void *) =
+        hook("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_");
     uint8_t key[0x100], before[sizeof key];
     memset(before, 0xa5, sizeof before);
     const int local_args[] = {0, 1, 0x100, 0x101};   // guest bools may leave the upper register bits set (hle.h)
+    g_net_on = 0;
     for (size_t i = 0; i < sizeof local_args / sizeof *local_args; i++) {
         if (key_uid) {
             memcpy(key, before, sizeof key);
-            // The Uid form is the host's own key (hle_friends_history.c, t_friends_history): a Uid other than the local user's is refused and the key cleared
-            CHECK(key_uid(key, uid, local_args[i]) == DM_FRIENDS_HISTORY_INVALID_UID, "play history key for another Uid is refused");
-            CHECK(!memcmp(key + DM_FRIENDS_HISTORY_KEY_SIZE, before + DM_FRIENDS_HISTORY_KEY_SIZE, sizeof key - DM_FRIENDS_HISTORY_KEY_SIZE), "the refusal writes only the key's 64 bytes");
+            CHECK(key_uid(key, uid, local_args[i]) == RES_FAIL, "play history key with Uid is unavailable offline");
+            CHECK(!memcmp(key, before, sizeof key), "failed key query with Uid leaves output untouched");
         }
         if (key_no_uid) {
             memcpy(key, before, sizeof key);
-            CHECK(key_no_uid(key, local_args[i]) == RES_FAIL, "play history key without Uid is unavailable");
+            CHECK(key_no_uid(key, local_args[i]) == RES_FAIL, "play history key without Uid is unavailable offline");
             CHECK(!memcmp(key, before, sizeof key), "failed key query without Uid leaves output untouched");
         }
     }
-    check_friend_ids();
+    if (add_ph) CHECK(add_ph(key, key, key) == RES_FAIL, "AddPlayHistory fails offline");
+
+    // In network mode (DM_NETWORK=lan / online), GetPlayHistoryRegistrationKey builds a 0x40-byte key with a blank HMAC and AddPlayHistory succeeds.
+    g_net_on = 1;
+    uint8_t uid2[16] = {2}, key_a[0x40 + 16], key_a2[0x40], key_b[0x40], key_no[0x40], zeros[32] = {0};
+    memset(key_a, 0xa5, sizeof key_a);
+    if (key_uid && key_no_uid) {
+        CHECK(key_uid(key_a, uid, 0x101) == RES_OK, "play history key with Uid succeeds in network mode");
+        CHECK(key_a[0] == 0x01 && key_a[1] == 0x01 && key_a[2] <= 7 && key_a[3] == 0 && key_a[4] == 1, "play history key header and low-byte local flag");
+        CHECK(!memcmp(key_a + 5, zeros, 11) && !memcmp(key_a + 0x20, zeros, 32), "reserved bytes and blank HMAC are zero");
+        for (size_t i = 0x40; i < sizeof key_a; i++) CHECK(key_a[i] == 0xa5, "play history key writes only 0x40 bytes");
+        CHECK(key_uid(key_a2, uid, 0x100) == RES_OK && key_a2[4] == 0 && !memcmp(key_a + 0x10, key_a2 + 0x10, 16), "same Uid keeps stable UUID and truncates local bool");
+        CHECK(key_uid(key_b, uid2, 1) == RES_OK && memcmp(key_a + 0x10, key_b + 0x10, 16) != 0, "distinct Uid gets distinct UUID");
+        CHECK(key_no_uid(key_no, 1) == RES_OK && key_no[0] == 0x01 && key_no[1] == 0x01 && key_no[4] == 1, "no-Uid play history key succeeds in network mode");
+        CHECK(key_uid(NULL, uid, 1) == RES_FAIL && key_no_uid(NULL, 1) == RES_FAIL, "null key output rejected in network mode");
+    }
+    if (add_ph) CHECK(add_ph(key_a, key_a, key_a) == RES_OK, "AddPlayHistory succeeds in network mode");
+    g_net_on = 0;
     // Blocked-user list availability, no-Uid forms, and methods on cut objects (issue #3177).
     uint8_t ctx[0x40], obj[0x40], ids[16] = {2};
     memset(ctx, 0x5a, sizeof ctx);
     memset(obj, 0x5a, sizeof obj);
-    // AsyncContext::Cancel is the Nextendo provider's (dm_nextendo_async_cancel), a wait entry: a context it never started does not cancel
-    Result (*up_init_nouid)(void *) = hook("_ZN2nn7friends12UserPresence10InitializeEv") ? h_fr_UpInitOpen : NULL;   // a wait entry: the hook itself
+    Result (*ac_cancel)(void *) = hook("_ZN2nn7friends12AsyncContext6CancelEv");
+    if (ac_cancel) CHECK(ac_cancel(ctx) == RES_OK, "AsyncContext::Cancel succeeds");
+    Result (*up_init_nouid)(void *) = hook("_ZN2nn7friends12UserPresence10InitializeEv");
     if (up_init_nouid) CHECK(up_init_nouid(presence) == RES_OK, "UserPresence::Initialize without Uid succeeds");
     Result (*open_nouid)(void) = hook("_ZN2nn7friends28DeclareOpenOnlinePlaySessionEv");
     Result (*close_nouid)(void) = hook("_ZN2nn7friends29DeclareCloseOnlinePlaySessionEv");

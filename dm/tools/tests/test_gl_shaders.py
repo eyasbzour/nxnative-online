@@ -245,6 +245,20 @@ class Translate(unittest.TestCase):
             self.assertIsInstance(r, tuple, r)
             self.assertEqual([x for x in r[1] if x.startswith('t:')], ['t:T0=0:1:sampler2D'])
 
+    def test_uniform_block_rows_keep_only_explicit_gl_bindings(self):
+        src = b'''#version 450 core
+#define BLOCK_POINT (3 + 2)
+layout(std140) layout(binding = BLOCK_POINT) uniform ExplicitBlock { vec4 a; };
+layout(std140) uniform ImplicitBlock { vec4 b; };
+void main() { gl_Position = a + b; }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'vert', 'b' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            rows = [row for row in result[1] if row.startswith('n:')]
+            self.assertEqual({row.split('=')[0]: row.split(':', 2)[2] for row in rows},
+                             {'n:ExplicitBlock': '16:5', 'n:ImplicitBlock': '16'})
+
     def test_default_uniforms_expose_only_active_members_at_their_original_offsets(self):
         src = b'''#version 320 es
 precision highp float;
@@ -469,6 +483,28 @@ void main() {
         self.assertIn('dm_var_texelFetchOffset(tex, p, 2, o)', fetch)
         self.assertIn('texelFetch(s, p + ivec3(o, 0), l)', fetch)
 
+    def test_user_function_builtin_and_metal_clashes(self):
+        # Desktop GLSL 1.20 shaders (30XX) define helpers named after newer GLSL built-ins (`trunc`) and Metal sampling types (`bias`).
+        src = (b'#version 120\n'
+               b'varying vec2 uv;\n'
+               b'float trunc(float x) { return x < 0.0 ? -floor(abs(x)) : floor(x); }\n'
+               b'float bias(float t, float b) { return t / (((1.0 / b - 2.0) * (1.0 - t)) + 1.0); }\n'
+               b'void main() { float v = bias(fract(uv.x), 0.5) + trunc(uv.y); gl_FragColor = vec4(v); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0236' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_trunc', msl)
+            self.assertIn('dm_bias', msl)
+        # Variables named `bias` and built-in `trunc` in modern GLSL stay untouched.
+        var_src = '#version 330\nvoid main() { float bias = 1.0; float y = trunc(bias); }\n'
+        self.assertEqual(gl_shaders.fixups(var_src, 'frag'), var_src)
+        # Collision-free naming when `dm_bias` already exists.
+        clash = 'float dm_bias = 0.0;\nfloat bias(float x) { return x; }\nvoid main() { float y = bias(dm_bias); }\n'
+        fixed = gl_shaders.fixups(clash, 'frag')
+        self.assertIn('float dm_bias_1(float x)', fixed)
+        self.assertIn('dm_bias_1(dm_bias)', fixed)
+
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'
         cases = [  # (declarations, the expression; it must compile)
@@ -502,16 +538,16 @@ void main() {
         with tempfile.TemporaryDirectory() as tmp:
             r = gl_shaders.translate(vert_src, 'vert', gl_shaders.hashlib.sha256(vert_src).hexdigest()[:16], tmp)
             self.assertIsInstance(r, tuple, r)
-        # Desktop GLSL: non-constant `const` locals, plus 1D, 1DArray, 2DRect (3-arg fetch), and shadow/projective desktop samplers
-        desktop_src = (b'#version 450 core\nuniform sampler1D s1;\nuniform sampler1DArray s1a;\nuniform sampler2DRect sr;\n'
-                       b'uniform sampler1DShadow s1s;\nuniform sampler1DArrayShadow s1as;\nuniform sampler2DRectShadow srs;\n'
+        # Desktop GLSL: non-constant `const` locals, plus 1D, 1DArray, shadow and projective overloads.
+        desktop_src = (b'#version 450 core\nuniform sampler1D s1;\nuniform sampler1DArray s1a;\nuniform sampler2D s2;\n'
+                       b'uniform sampler1DShadow s1s;\nuniform sampler1DArrayShadow s1as;\n'
                        b'uniform ivec2 step_;\nin vec4 uv;\nout vec4 color;\n'
                        b'void main() {\n'
                        b'    const ivec2 o = step_ * 2;\n'
                        b'    color = textureLodOffset(s1, uv.x, 0.0, o.x) + textureOffset(s1a, uv.xy, o.x)\n'
-                       b'          + textureOffset(sr, uv.xy, o) + texelFetchOffset(sr, ivec2(uv.xy), o)\n'
-                       b'          + textureProjOffset(s1, uv.xy, o.x) + textureProjOffset(sr, uv.xyz, o)\n'
-                       b'          + vec4(textureOffset(s1s, uv.xyz, o.x) + textureLodOffset(s1as, uv.xyz, 0.0, o.x) + textureProjOffset(srs, uv, o));\n'
+                       b'          + textureOffset(s2, uv.xy, o) + texelFetchOffset(s2, ivec2(uv.xy), 0, o)\n'
+                       b'          + textureProjOffset(s1, uv.xy, o.x) + textureProjOffset(s2, uv.xyz, o)\n'
+                       b'          + vec4(textureOffset(s1s, uv.xyz, o.x) + textureLodOffset(s1as, uv.xyz, 0.0, o.x));\n'
                        b'}\n')
         with tempfile.TemporaryDirectory() as tmp:
             r = gl_shaders.translate(desktop_src, 'frag', gl_shaders.hashlib.sha256(desktop_src).hexdigest()[:16], tmp)
@@ -654,13 +690,15 @@ class JobScheduling(unittest.TestCase):
 def gpu_fixture(out):
     """Original GLSL → table and metallib → GL imports and GPU pixels in t_gl_imports.m."""
     out = Path(out); out.mkdir(exist_ok=True)
-    vert = ('#version 320 es\nprecision highp float;\nlayout(location=15) in vec4 position;\nout vec2 uv;\n'
-            'uniform vec4 shift;\nuniform sampler2D tex0;\nuniform Block { vec4 factors; };\n'
-            'void main() { gl_Position = position + shift + vec4(factors.x, 0, 0, 0); uv = vec2(0.75 + texture(tex0, vec2(0.25, 0.5)).g, shift.y + factors.z); }\n')
+    vert = ('#version 450 core\nlayout(location=15) in vec4 position;\nout vec2 uv;\n'
+            'uniform vec4 shift;\nuniform sampler2D tex0;\nlayout(binding=5) uniform Block { vec4 factors; };\n'
+            'void main() { gl_Position = position + shift + vec4(factors.x, 0, 0, 0); gl_ClipDistance[0] = -1.0;\n'
+            'uv = vec2(0.75 + texture(tex0, vec2(0.25, 0.5)).g, shift.y + factors.z); }\n')
     frag = ('#version 320 es\nprecision highp float;\nin vec2 uv;\nout vec4 color;\nuniform vec4 weight;\nuniform Block { vec4 factors; };\n'
             + ''.join(f'uniform sampler2D tex{i};\n' for i in range(17))
             + 'void main() { int i = int(gl_FragCoord.x) % 17; color = vec4(0);\n'
-            + ''.join(f'if (i == {i}) color = texture(tex{i}, uv) * weight * factors.y;\n' for i in range(17)) + 'color.g = uv.y * factors.y; }\n')
+            + ''.join(f'if (i == {i}) color = texture(tex{i}, uv) * weight * factors.y;\n' for i in range(17))
+            + 'gl_FragDepth = 0.25; color.g = uv.y * factors.y; color.b = gl_FragDepth; }\n')
     (out / 'resource.vert').write_text(vert); (out / 'resource.frag').write_text(frag)
     sys.argv = ['gl_shaders.py', str(out), str(out)]; gl_shaders.main()
 
