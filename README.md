@@ -8,11 +8,12 @@ It is not an emulator: the game's own code runs directly on the Apple chip, with
 
 This fork of [seedds/nxnative](https://github.com/seedds/nxnative) follows its main branch, with a few additions on top:
 
+- Online play on [Nextendo](https://nextendo.network), a community service that stands in for Nintendo's servers. Build with `--nextendo`, then sign in under **Online on Nextendo** in the launcher. It runs on seedds's network mode, through one provider interface (`dm/host/online_provider.h`). Super Mario Bros. Wonder was played online this way before the move to seedds's network code; the moved version has not been tried on a device yet.
 - Internal resolution for NVN games that have no Render scale of their own. From 50 to 100 %, a lower value draws the game's 3D at fewer pixels, for less GPU load and heat. It has been tried on a Mac, not yet on an iPhone.
 - A/B buttons on the Mac: Nintendo, or Xbox / PlayStation with A at the bottom and B on the right, for connected controllers and raw HID gamepads.
 - A GitHub Actions workflow (`build-ipa.yml`) that builds an IPA and publishes it as a private draft release.
 
-The fork's networking fixes (the game's own errno, RecvMsg and SendMsg, EventFd in the socket table, the default route's IP) went upstream in December 2026 and are part of seedds's network mode now (`DM_NETWORK=lan` and `online`). Nextendo online play is being moved onto that code and is not on main for now. [docs/settings.md](docs/settings.md#internal-resolution) describes the settings.
+The fork's networking fixes (the game's own errno, RecvMsg and SendMsg, EventFd in the socket table, the default route's IP) went upstream in December 2026 and are part of seedds's network mode now (`DM_NETWORK=lan` and `online`). [docs/settings.md](docs/settings.md#online-on-nextendo) describes the settings.
 
 Everything below this section is upstream's README.
 

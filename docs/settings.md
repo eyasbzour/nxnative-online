@@ -5,6 +5,7 @@ The screen before the game starts shows the settings the game supports. A settin
 - [Tested defaults](#tested-defaults)
 - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Internal resolution](#internal-resolution), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [A/B buttons](#ab-buttons), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
+- [Online on Nextendo](#online-on-nextendo)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
 - [In-game menu](#in-game-menu)
@@ -188,6 +189,16 @@ Mac only, off by default: when the game window is no longer in front (you click 
 ### Switch 2 controllers
 
 **Off** by default. On, the game takes Joy-Con 2 and Pro Controller 2 over Bluetooth: hold the small Sync button on one during the game, until its player lights sweep, to pair it. On the Mac it pairs with this Mac, and after that a press of any of its buttons connects it ([Switch 2 controllers](playing.md#switch-2-controllers-mac)); macOS asks for Bluetooth access the first time, and again after the app is packed again. On iPhone and iPad it is used without pairing, so hold Sync again after each start of the game ([on iPhone and iPad](playing.md#switch-2-controllers-iphone-and-ipad)); iOS asks for Bluetooth access the first time. In an `env.txt`: `DM_SW2=1`.
+
+## Online on Nextendo
+
+This section is only in an iPhone or iPad app built with `--nextendo` (`scripts/build_ipa_from_nsp.py`). [Nextendo](https://nextendo.network) is a community service that stands in for Nintendo's servers.
+
+- **Play online on Nextendo** is on by default. The game then plays online through Nextendo. Turn it off and the game plays as [LAN play](#lan-play) sets.
+- **Nextendo account** shows the account a game plays with, and signs in or out. Nextendo asks for a verified e-mail address and a Discord link before online play.
+- **Birthday, if Nextendo has none** is the birthday a game reads when the account has none. It shows once you are signed in.
+
+On the Mac, build with `--nextendo --platform mac`, then sign in once with `make -C dm/host nextendo_login` and `dm/host/nextendo_login sign-in`.
 
 ## Performance
 
