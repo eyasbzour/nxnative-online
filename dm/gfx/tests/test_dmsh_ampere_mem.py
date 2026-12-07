@@ -295,6 +295,15 @@ class Bmsk(Translated):
     def test_a_wrapping_mask_tests_only_their_sum(self):
         self.assertEqual(self.msl(self.WRAP).count('>= 32u'), 1)
 
+    def test_uniform_masks_use_uniform_sources_and_destination(self):
+        to_uniform = inst(0x000fe20000000000, 0x00000000030373c2) + inst(0x000fe20000000000, 0x00000000040473c2)
+        from_uniform = inst(0x000fe20000000f00, 0x0000000600037c02)   # MOV R3, UR6
+        for name, lo, expected_checks in (('register', 0x000000040306729b, 3), ('immediate', 0x000000070306789b, 1)):
+            with self.subTest(form=name):
+                mask = inst(0x000fe40008000000, lo)   # UBMSK UR6, UR3, UR4 or 7
+                msl = self.translate(self.MOVS + to_uniform + mask + from_uniform + inst(*SUATOM) + inst(*EXIT))
+                self.assertGreaterEqual(msl.count('>= 32u'), expected_checks)
+
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class PixelCovered(unittest.TestCase):
@@ -660,6 +669,17 @@ class Shared(Translated):
         store = msl.index('[8] = ')   # the STS after it: byte 0x20, word 8
         self.assertEqual(len(barriers), 2, msl)
         self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1] < store, msl)
+
+    # ... and on macOS 27 (an M2 Pro) the second of them does not wait for the reads: the build's rewrite has both order device memory as well
+    # (dm/gfx/tests/test_dmsh_ldsm_barriers.py; Tears of the Kingdom - Switch 2 Edition's movie network wrote channels 10 and 11 of whole threadgroups wrong, elsewhere each run)
+    def test_the_build_s_rewrite_takes_both_brackets(self):
+        import dmsh_rewrite
+        msl = dmsh_rewrite.ldsm_barriers(self.msl(mov(3, 0x40), inst(*self.LDSM_MT88), sts(0x20, 20)))
+        barriers = [m.start() for m in re.finditer(re.escape(dmsh_rewrite.LDSM_BARRIER_DEVICE), msl)]
+        reads = [m.start() for m in re.finditer(r'spvSubgroupShuffle\(', msl)]
+        self.assertEqual(len(barriers), 2, msl)
+        self.assertNotIn(dmsh_rewrite.LDSM_BARRIER, msl)
+        self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1], msl)
 
 
 class Pokopia(Translated):

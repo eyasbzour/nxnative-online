@@ -84,7 +84,7 @@ static void t_math(void) {
 static void t_pad_hid_gip_xusb_replace(void) {
     // Raw HID: override replaces PAD_HID_DEAD (0.12), never compounds it
     pad_hid h; int32_t s[4];
-    pad_hid_init(&h, NULL, PAD_HID_DEFAULT, 0);   // 0: Nintendo A/B (DM_PAD_AB)
+    pad_hid_init(&h, NULL, PAD_HID_DEFAULT);
     h.has[PH_X] = h.has[PH_Y] = h.has[PH_Z] = h.has[PH_RZ] = 1;
     set_dz_env("20", "0");
     h.axis[PH_X] = 0.19f; h.axis[PH_Y] = 0.f; h.axis[PH_Z] = 0.05f; h.axis[PH_RZ] = 0.f;

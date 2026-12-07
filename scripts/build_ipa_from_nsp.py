@@ -1796,7 +1796,22 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
     return dst
 
 
-def packed_romfs(repo, game, app):
+TRINITY_SCRIPT = Path('script/lua/bin/release/main/main.blua')
+TRINITY_DESCRIPTOR = Path('arc/data.trpfd')
+
+
+def trinity_refresh_matched(patched):
+    match_log = patched / 'main.match.tsv'
+    if not match_log.is_file():
+        return False
+    for line in match_log.read_text().splitlines():
+        fields = line.split('\t')
+        if len(fields) >= 3 and fields[:2] == ['patch', 'Trinity 60 fps refresh rate'] and fields[2].startswith('0x'):
+            return True
+    return False
+
+
+def packed_romfs(repo, game, app, *, trinity_overlay=None):
     source = rfs.source(game)
     profile = repo / 'dm/games' / f'{app:016X}'
     defaults = profile / 'romfs_defaults'
@@ -1810,6 +1825,10 @@ def packed_romfs(repo, game, app):
     main = game / 'ExeFS/main'
     redengine_scripts = (app == 0x040012F028BC2000 and main.is_file() and build_id(main) == redengine3_defaults.MAIN
                          and rfs.is_image(source) and redengine3_defaults.matches(source))
+    trinity_scripts = (trinity_overlay is not None and rfs.is_image(source)
+                       and (source / 'arc/data.trpfs').is_file() and (source / TRINITY_DESCRIPTOR).is_file()
+                       and not (source / TRINITY_SCRIPT).exists()
+                       and not (source / 'config/trinity_config/data.trowc').exists())
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('ini_defaults.tsv', ini_defaults, None),
@@ -1820,7 +1839,7 @@ def packed_romfs(repo, game, app):
         if rules.is_file():
             break
     else:
-        if not files and not redengine_layout and not redengine_scripts:
+        if not files and not redengine_layout and not redengine_scripts and not trinity_scripts:
             return source
         adapter, path = None, None
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
@@ -1837,6 +1856,9 @@ def packed_romfs(repo, game, app):
     if redengine_scripts:
         input_files.append(Path(redengine3_defaults.__file__))
         generated_paths.append(redengine3_defaults.TYPE_ROOT)
+    if trinity_scripts:
+        input_files.extend(repo / 'dm/gfx/tools' / name for name in ('trinity_steps.py', 'shader_split.py'))
+        generated_paths.extend(p.as_posix() for p in (TRINITY_DESCRIPTOR, TRINITY_SCRIPT))
     inputs = fingerprint(source_id, [p.as_posix() for p in relpaths] + generated_paths, ('files', input_files))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
@@ -1844,6 +1866,13 @@ def packed_romfs(repo, game, app):
     count, paths, changes, additions, script_changes = 0, [], [], [], []
     try:
         image = rfs.Image(source)
+        if trinity_scripts and trinity_overlay is not None:
+            with tempfile.TemporaryDirectory(prefix='trinity-steps-', dir=game) as tmp:
+                overlay = Path(tmp)
+                trinity_overlay(source, overlay)
+                if (overlay / TRINITY_SCRIPT).is_file():
+                    script_changes.append((image.find(TRINITY_DESCRIPTOR.as_posix()), (overlay / TRINITY_DESCRIPTOR).read_bytes()))
+                    additions.append((TRINITY_SCRIPT, (overlay / TRINITY_SCRIPT).read_bytes()))
         if redengine_scripts:
             script_changes = redengine3_defaults.script_changes(source, image)
             options_path = source / commandline
@@ -1911,6 +1940,13 @@ def packed_romfs(repo, game, app):
             romfs_image.replace_file(rfs.Image(staged), key, updated)
         for relative, data in additions:
             image = rfs.Image(staged)
+            if relative == TRINITY_SCRIPT and trinity_scripts:
+                for directory in reversed(relative.parents):
+                    try:
+                        image.find(directory.as_posix())
+                    except FileNotFoundError:
+                        romfs_image.add_directory(image, image.find(directory.parent.as_posix()), directory.name)
+                        image = rfs.Image(staged)
             parent = image.find(relative.parent.as_posix())
             romfs_image.add_file(image, parent, relative.name, data)
         if redengine_scripts:
@@ -2088,7 +2124,7 @@ def collect_nros(py, repo, romfs, dst, env, logs):
     if not nrrs:
         rmtree(dst); rmtree(kf)   # an update can remove its NRRs: do not carry the previous manifest into the rewrite
         return {}
-    key = fingerprint(('files', nrrs + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py',
+    key = fingerprint(('files', nrrs + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py',
                                                            'dm/tools/hovercraft.py')]), ('tree', romfs))
     if not ((dst / 'nro.tsv').is_file() and reused(kf, key) is not None):
         tmp = dst.with_name(dst.name + '.partial'); rmtree(tmp)
@@ -2824,7 +2860,7 @@ def checked_cap(g):   # the profile's stdalloc_cap row is the one an earlier reg
     return any(l.startswith('stdalloc_cap\t') and i and lines[i - 1].startswith(f'# {CHECKED_CAP}') for i, l in enumerate(lines))
 
 
-def region_check(repo, d, patched, work, env, logs, g, mac_only=False):
+def region_check(repo, d, patched, work, env, logs, g, mac_only=False, *, aoc=None):
     """The address region check of a provisional or derived profile whose game has virtual address memory: the game boots in the Mac host (headless and silent, no shader libraries) with the
     Mac host's console-sized alias region (64 GB for Switch 1, 128 GB for Switch 2), so whatever it reserves fits, until it has run REGION_CHECK_NNMAIN_SECS in nnMain. The host's region table (DM_REGIONS, from the
     observation gates the rewriter places in the sdk) says which regions the game took, where each request returns to in the game, through which SDK API and how much of it it used, and where they reach
@@ -2841,6 +2877,7 @@ def region_check(repo, d, patched, work, env, logs, g, mac_only=False):
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(g.table('shader_map.tsv')),
                 DM_KEEP_ALIAS_CUTS='1', DM_REGIONS=str(table))
+    if aoc: henv['DM_AOC_DIR'] = str(aoc)
     henv.pop('DM_ALIAS_SIZE', None)   # let the Mac host supply its console-sized alias region (64 GB Switch 1, 128 GB Switch 2)
     PROG.set(step='booting the game')
     t0, seen = time.time(), {}
@@ -3565,9 +3602,10 @@ def build_gl_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
 
 class PsoLines:
     """Progress of pso_offline.py (both mac_pso and IpaWatch): batch counts ("<arch>: batch i/n: ready (...)", counting ready lines because compute batches finish in any order),
-    "<arch>: merging n batches" (metal-pack), and "prewarm: ..." steps. Returns True when the line was handled"""
+    "<arch>: merging n batches" (metal-pack), and "prewarm: ..." batch counts and steps. Returns True when the line was handled"""
     BATCH = re.compile(r'^pso_offline: (\w+): batch \d+/(\d+): (ready)?')
     MERGE = re.compile(r'^pso_offline: (\w+): merging (\d+) batches')
+    PREWARM_BATCH = re.compile(r'^pso_offline: prewarm: (\w+): batch \d+/(\d+): (ready)?')
 
     def __init__(self): self.ready, self.started = collections.Counter(), set()
 
@@ -3583,6 +3621,16 @@ class PsoLines:
             return True
         if m := self.MERGE.match(line):
             PROG.set(step=f'{m.group(1)}: merging {int(m.group(2)):,} batches (metal-pack)')
+            return True
+        if m := self.PREWARM_BATCH.match(line):
+            arch, total = m.group(1), int(m.group(2))
+            key = f'prewarm:{arch}'
+            if m.group(3):
+                self.ready[key] += 1; self.started.add(key)
+                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
+            elif key not in self.started:
+                self.started.add(key)
+                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
             return True
         if line.startswith('pso_offline: prewarm:'):
             PROG.set(step=line.removeprefix('pso_offline: ').strip())
@@ -3961,6 +4009,52 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     PROG.end(f'{out.name}, ' + ('reused (inputs unchanged)' if unchanged else amount(tree_size(out)[1], 'B')))
 
 
+def last_build_path(app):
+    """Per-title machine-local record of the last Mac app build's source input and options, shared between Terminal runs and the GUI."""
+    return Path(os.path.expanduser('~/Library/Application Support/nxnative')) / f'{app:016X}' / 'last_build.json'
+
+
+def save_last_build(app, input_path, *, keys=None, work_dir_path=None, build_root_path=None, build_folder=None, aoc_dir=None,
+                    icon_path=None, fallback_icon_path=None, app_name='', bundle_id='', package_version='', title_id='', language='',
+                    exefs_patches='', seen_shaders=False, prebake=True, motion=True, keep_extracted=False, allow_damaged=False,
+                    allow_other_metal=False, allow_shader_regressions=False):
+    """Write the last Mac app build's config atomically to Application Support (never inside the .app bundle). Best-effort: never fails a build."""
+    payload = {
+        'inputPath': str(input_path),
+        'keysPath': str(keys) if keys else '',
+        'platform': 'mac-app',
+        'outputPath': '',
+        'workDir': str(work_dir_path) if work_dir_path else '',
+        'buildRoot': str(build_root_path) if build_root_path else '',
+        'aocDir': str(aoc_dir) if aoc_dir else '',
+        'iconPath': str(icon_path) if icon_path else '',
+        'fallbackIconPath': str(fallback_icon_path) if fallback_icon_path else '',
+        'appName': app_name or '',
+        'bundleID': bundle_id or '',
+        'packageVersion': package_version or '',
+        'titleID': title_id or '',
+        'language': language or '',
+        'exefsPatchesDir': exefs_patches or '',
+        'seenShadersOnly': bool(seen_shaders),
+        'prebakePipelines': bool(prebake),
+        'enableMotion': bool(motion),
+        'keepExtracted': bool(keep_extracted),
+        'allowDamaged': bool(allow_damaged),
+        'allowOtherMetal': bool(allow_other_metal),
+        'allowShaderRegressions': bool(allow_shader_regressions),
+    }
+    if build_folder:
+        payload['buildFolder'] = str(build_folder)
+    path = last_build_path(app)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def find_repo(here):   # this file lives in the repository's scripts/; walk up to the level that has dm/tools/nx_extract/Program.cs
     for d in here.parents:
         if (d / 'dm/tools/nx_extract/Program.cs').exists(): return d
@@ -4268,7 +4362,8 @@ def _main(args, cleanup):
     default_gpu_opt = (getattr(args, 'default_gpu', None) or PSO_DEFAULT_GPU).strip()
     if default_gpu_opt and not gamemod.valid_gpu_list(default_gpu_opt):
         raise BuildError(f'--default-gpu / PSO_DEFAULT_GPU takes GPU architectures such as g19p or g18p,g19p (not none): {default_gpu_opt}')
-    nsp_dir = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
+    raw_input = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
+    nsp_dir = raw_input
     if not nsp_dir.exists(): raise BuildError(f'not a folder: {nsp_dir}')
     nup = nup_file(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
     aoc_dir = None
@@ -4279,12 +4374,14 @@ def _main(args, cleanup):
     if nsp_dir.is_file(): nsp_dir = nsp_dir.parent
     dump = 'nup' if nup else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
     existing = False if dump else existing_build_folder(nsp_dir)
+    explicit_work = work_dir(args)
     if existing:
-        requested_work = work_dir(args)
+        requested_work = explicit_work
         if requested_work is not None and requested_work != nsp_dir:
             raise BuildError(f'{nsp_dir} is already the work folder; --work-dir must be omitted or name the same folder, not {requested_work}')
         args = types.SimpleNamespace(**vars(args))
         args.work_dir = str(nsp_dir)
+        explicit_work = None
         if not keep:
             say('keeping the extracted game files all the same: this build folder is the game input')
             keep = True
@@ -4528,7 +4625,7 @@ def _main(args, cleanup):
     ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
     if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
-        PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac)
+        PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
     sh = work / 'shader'
@@ -4604,7 +4701,13 @@ def _main(args, cleanup):
     jit = uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
-    romfs = packed_romfs(repo, game, app)
+    def make_trinity_overlay(source, overlay):
+        assert oodle is not None
+        log = logs / 'trinity_steps.log'
+        if run([py, repo / 'dm/gfx/tools/trinity_steps.py', source, overlay], log, env=dict(env, **oodle()), fatal=False):
+            raise ValueError(f'could not prepare the Trinity movement script (see {log})')
+    trinity_overlay = make_trinity_overlay if gfx == 'nvn' and oodle and trinity_refresh_matched(patched) else None
+    romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
@@ -4620,8 +4723,21 @@ def _main(args, cleanup):
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
+        prebake = PREBAKE if args.prebake is None else args.prebake
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
-                gpu_opt, programs, control, PREBAKE if args.prebake is None else args.prebake, runtime_python=runtime_python, romfs=romfs)
+                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs)
+        if (out_ipa / 'Contents/MacOS/dmhost').is_file():
+            save_last_build(
+                app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
+                build_folder=work if explicit_work is None and not existing else None,
+                aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=spare_icon,
+                app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
+                package_version=args.package or PACKAGE, title_id=want, language=lang_in,
+                exefs_patches=exefs_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,
+                keep_extracted=KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted,
+                allow_damaged=ALLOW_DAMAGED, allow_other_metal=ALLOW_OTHER_METAL,
+                allow_shader_regressions=ALLOW_SHADER_REGRESSIONS,
+            )
         rmtree(work / 'tmp')
         say(f'done: {out_ipa} ({tree_size(out_ipa)[1] / 2**30:.1f} GB); '
             f'open it from Finder. Its save is in ~/Library/Application Support/nxnative/{app:016X}/, its log in ~/Library/Logs/nxnative/{app:016X}.log')

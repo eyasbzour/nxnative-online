@@ -1571,7 +1571,7 @@ class Script(unittest.TestCase):
                 (tmp / 'pso/mac/applegpu_g13s-prewarm-00.keys').write_bytes(b'DMPSOIX1')
                 (tmp / 'pso/mac/prewarm.tsv').write_text('chain\told\n')
 
-                def run_real_pso_offline(cmd, _on_line, prof=tmp / 'profile', host_path=tmp / 'dmhost'):
+                def run_real_pso_offline(cmd, _on_line, prof=tmp / 'profile', host_path=tmp / 'dmhost', lib_path=tmp / 'shader/cache/b-0123456789ab/k.metallib'):
                     args = []
                     skip = False
                     for item in cmd[2:]:
@@ -1587,12 +1587,21 @@ class Script(unittest.TestCase):
                     real_sp = po.subprocess.run
                     def fake_host(subcmd, **kw):
                         subcmd = [str(c) for c in subcmd]
-                        if subcmd == ['sysctl', '-n', 'kern.osversion']: return subprocess.CompletedProcess(subcmd, 0, '26A1\n', '')
                         if subcmd == [str(host_path.resolve())]:
                             made = Path(kw['env']['DM_PSO_PREBUILD_OUT']); made.mkdir(parents=True, exist_ok=True)
-                            (made / 'applegpu_g13s-prewarm-00.mtl4a').write_bytes(b'fresh prewarm')
-                            (made / 'applegpu_g13s-prewarm-00.keys').write_bytes(b'DMPSOIX2')
-                            (made / 'prewarm.tsv').write_text('chain\t0123456789ab\n')
+                            vh = hashlib.sha256(lib_path.read_bytes()).hexdigest().upper()
+                            (made / 'prewarm_export.json').write_text(json.dumps({
+                                'format': 1, 'chain': '0123456789ab', 'depth': 'near=-w', 'lines': 1,
+                                'libraries': [{'label': vh, 'path': 'k.metallib'}],
+                                'function_descriptors': {'library_function_descriptors': [{'label': 'F0', 'library': vh, 'name': 'main0'}]},
+                                'pipelines': [{'kind': 'render_pipeline_descriptors', 'key': '0000000000000001',
+                                               'desc': {'vertex_function_descriptor': 'fnd:F0', 'label': 'p0'}}]}))
+                            (made / 'prewarm.tsv').write_text('chain\t0123456789ab\ndepth\tnear=-w\nlines\t1\npipelines\t1\n')
+                            return subprocess.CompletedProcess(subcmd, 0)
+                        if 'metal-tt' in subcmd and '-version' in subcmd:
+                            return subprocess.CompletedProcess(subcmd, 0, 'AIR-TT 32023.922\n', '')
+                        if 'metal-tt' in subcmd and '-o' in subcmd:
+                            Path(subcmd[subcmd.index('-o') + 1]).write_bytes(b'fresh prewarm')
                             return subprocess.CompletedProcess(subcmd, 0)
                         return real_sp(subcmd, **kw)
                     with mock.patch.object(po.subprocess, 'run', fake_host), contextlib.redirect_stdout(io.StringIO()):
@@ -1827,6 +1836,41 @@ class SeenShaders(unittest.TestCase):   # --seen-shaders: the keys, the partial 
         lib = str(self.sh / f'partial/b-{self.CHAIN}')
         pso = next(c for c in ran if c[1].endswith('pso_offline.py')); pack = ran[-1]
         self.assertEqual(pso[pso.index('--msl') + 1], lib); self.assertEqual(pack[pack.index('--msl') + 1], lib)
+
+
+class LastBuildRecordTest(unittest.TestCase):
+    def test_save_last_build_writes_shared_json_under_application_support(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tid = 0x01002CD00A51C000
+            with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                nsp.save_last_build(
+                    tid, Path('/Volumes/Games/Baba'),
+                    keys=Path('/Users/test/.switch/prod.keys'),
+                    build_root_path=Path('/Volumes/Builds'),
+                    build_folder=Path('/Volumes/Builds/01002CD00A51C000_build'),
+                    language='ja', seen_shaders=True, prebake=False, motion=False,
+                )
+                dest = nsp.last_build_path(tid)
+                self.assertEqual(dest, home / 'Library/Application Support/nxnative/01002CD00A51C000/last_build.json')
+                data = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data['inputPath'], '/Volumes/Games/Baba')
+                self.assertEqual(data['keysPath'], '/Users/test/.switch/prod.keys')
+                self.assertEqual(data['platform'], 'mac-app')
+                self.assertEqual(data['outputPath'], '')
+                self.assertEqual(data['buildRoot'], '/Volumes/Builds')
+                self.assertEqual(data['buildFolder'], '/Volumes/Builds/01002CD00A51C000_build')
+                self.assertEqual(data['language'], 'ja')
+                self.assertTrue(data['seenShadersOnly'])
+                self.assertFalse(data['prebakePipelines'])
+                self.assertFalse(data['enableMotion'])
+
+                # Explicit work_dir omits cleanable buildFolder
+                nsp.save_last_build(tid, Path('/Volumes/Games/Game.nup'), work_dir_path=Path('/tmp/custom_work'))
+                data2 = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data2['inputPath'], '/Volumes/Games/Game.nup')
+                self.assertEqual(data2['workDir'], '/tmp/custom_work')
+                self.assertNotIn('buildFolder', data2)
 
 
 if __name__ == '__main__':

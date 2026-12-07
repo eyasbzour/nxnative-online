@@ -594,6 +594,74 @@ class Matching(unittest.TestCase):
             self.assertNotIn('SCREEN_ASPECT', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
+    def test_profile_match_stubs_runs_multiple_named_groups(self):
+        # A game profile's MATCH_STUBS supports multiple independent named stub groups via locate_stubs,
+        # and native FPS stays blocked unless every fps_required named group sets ctx.fps_ready = True.
+        import subprocess
+        img = image({0x100: [NOP, RET], 0x200: [MOV, RET]})
+        mod = Image(img, 0x2000)
+        fp_a, fp_b = mod.fingerprint(0x100), mod.fingerprint(0x200)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nso_hdr = bytearray(0x100)
+            nso_hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', nso_hdr, 0x10, 0x100, 0, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)
+            struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)
+            nso_hdr[0x40:0x50] = bytes.fromhex('bb' * 16)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
+            gid = '0100000000000098'
+            pdir = root / 'profiles' / gid; pdir.mkdir(parents=True)
+            env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
+
+            # Both independent named groups match and install; fps_required group sets fps_ready -> unblocked.
+            (pdir / 'patches.py').write_text(
+                'from nso_asm import B, NOP\n'
+                'def stub_a(ctx):\n'
+                '    site = ctx.base; ctx.site(site, "1f2003d5")\n'
+                '    at = ctx.here(); ctx.emit(NOP); ctx.emit(B(ctx.here(), site + 4))\n'
+                '    ctx.put(site, [B(site, at)], "group a")\n'
+                '    ctx.fps_ready = True\n'
+                'def stub_b(ctx):\n'
+                '    site = ctx.base; ctx.site(site, "e00317aa")\n'
+                '    at = ctx.here(); ctx.emit(0xaa1703e0); ctx.emit(B(ctx.here(), site + 4))\n'
+                '    ctx.put(site, [B(site, at)], "group b")\n'
+                f'MATCH_STUBS = {{"main": [\n'
+                f'    {{"name": "group a", "size": 8, "fingerprints": ["{fp_a}"], "stub": stub_a, "fps_required": True}},\n'
+                f'    {{"name": "group b", "size": 8, "fingerprints": ["{fp_b}"], "stub": stub_b}},\n'
+                f']}}\n'
+            )
+            out1 = root / 'out1'; out1.mkdir()
+            r1 = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out1), 'main'], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            cuts1 = (out1 / 'main.cuts.tsv').read_text()
+            self.assertIn('group a [function match]', cuts1)
+            self.assertIn('group b [function match]', cuts1)
+            self.assertNotIn('NATIVE_FPS_BLOCKED', (out1 / 'main.fixups.tsv').read_text())
+            self.assertNotIn('[RED]', r1.stdout + r1.stderr)
+
+            # An unmatched fps_required group logs [RED] and keeps NATIVE_FPS_BLOCKED while group b still installs.
+            (pdir / 'patches.py').write_text(
+                'from nso_asm import B\n'
+                'def stub_a(ctx): ctx.fps_ready = True\n'
+                'def stub_b(ctx):\n'
+                '    site = ctx.base; ctx.site(site, "e00317aa")\n'
+                '    at = ctx.here(); ctx.emit(0xaa1703e0); ctx.emit(B(ctx.here(), site + 4))\n'
+                '    ctx.put(site, [B(site, at)], "group b")\n'
+                f'MATCH_STUBS = {{"main": [\n'
+                f'    {{"name": "group a", "size": 8, "fingerprints": ["{"0" * 64}"], "stub": stub_a, "fps_required": True}},\n'
+                f'    {{"name": "group b", "size": 8, "fingerprints": ["{fp_b}"], "stub": stub_b}},\n'
+                f']}}\n'
+            )
+            out2 = root / 'out2'; out2.mkdir()
+            r2 = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out2), 'main'], env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            self.assertIn('group b [function match]', (out2 / 'main.cuts.tsv').read_text())
+            self.assertIn('NATIVE_FPS_BLOCKED', (out2 / 'main.fixups.tsv').read_text())
+            self.assertIn("[RED] stub 'group a' skipped", r2.stdout + r2.stderr)
+
     def test_overlapping_rules_are_rejected(self):
         other = dict(self.rule, name='another patch')
         with self.assertRaisesRegex(MatchError, 'overlap'):
@@ -700,6 +768,23 @@ class Matching(unittest.TestCase):
                 with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
             self.assertIn("function patch 'heap' skipped", printed.getvalue())
             self.assertNotIn('[RED]', printed.getvalue())
+
+    def test_sdk_wide_rules_apply_to_nnsdk_in_subsdk(self):
+        # Some titles ship nnSdk in subsdk0 rather than sdk (Hogwarts Legacy Switch 2); SDK-wide rules apply only when the nnSdk marker is present.
+        code = patch_registry_code()
+        gid = '04009570209F8000'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / 'tools').mkdir()
+            (root / 'tools/sdk_patches.py').write_text(f'MATCH_CUTS = {{"sdk": [{self.rule!r}]}}\n')
+            (root / 'tools/engine_patches.py').write_text('')
+            for marker, expected in ((b'NintendoSdk_nnSdk-Generic_20_5_7', ADD), (b'NintendoSDK_nnSdk-18_3_0', ADD), (b'NintendoSDK_movie-20_5_7', MOV)):
+                with self.subTest(marker=marker):
+                    img = bytearray(self.original); img[0x2800:0x2800 + len(marker)] = marker
+                    out = root / 'out' / marker.decode()
+                    ns = dict(__file__=str(root / 'tools/patch_nso.py'), os=os, glob=glob, importlib=importlib,
+                              MOD=SimpleNamespace(build_id=bytes(16)), IMG=img, TEXT_END=0x2000, NAME='subsdk0', outdir=str(out))
+                    with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
+                    self.assertEqual(struct.unpack_from('<I', img, 0x108)[0], expected)
 
     def test_alias_only_cuts_recorded_for_both_registered_and_matched_rules(self):
         # ALIAS_CUTS (build-keyed CUTS) and alias_only=True on MATCH_CUTS both feed ALIAS_APPLIED for fixups.tsv

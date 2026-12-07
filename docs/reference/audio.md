@@ -442,6 +442,13 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Open:** what the +0x108 word means; no caller seen reads it.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`; SDK 20+).
 
+### Enumerating virtual audio outputs and opening a polling stream
+
+- **Symptom:** FMOD initialization aborts with Result `0xa99` after the SDK tries to connect to `auddmg:u`. With enumeration supplied, the format query triggers the same abort.
+- **Cause:** SDK 20.5.14 opens a device-manager session from `ListVirtualOutputDevices` (`sdk+0x1fa0bc` on failure) and `IsVirtualOutputDeviceStreamFormatSupported` (`sdk+0x1fa30c`). The host already supplies the default device and handles opening its streams. The SDK's `GetOutputStreamFormat` returns a reference from its native stream object, while the host stores the format in its own stream.
+- **Fix:** enumerate the host's default virtual output. The format query returns an SDK Result, with zero for supported 48 kHz PCM16 and float formats in mono, stereo or 5.1. The five-argument `OpenOutputStream` overload opens through the same host output as the other overloads and leaves the release event unset. Return a reference to the open stream's stored format. `t_output_stream` checks enumeration bounds, format selection, polling open and the opened stream's format.
+- **Found on:** [Hollow Knight: Silksong – Nintendo Switch 2 Edition](../../dm/games/040013C00E930000/README.md), where FMOD opens and starts a polling 48 kHz stereo stream.
+
 ### The AudioOutBuffer handed to the SDK is its own 40-byte object
 
 - **Symptom:** a game that resamples its own audio plays, in one block of every four, the sound of four blocks earlier: Metro 2033 Redux (44.1 kHz to 48 kHz in the game's own resampler) re-appended 518 of its 2,095 loud 8192-byte blocks (24.7 %) still holding the contents of the block 4 appends back, so that audio left 170.6 ms behind; after the fix 0 of 1,989, with no block appended twice or lost and no underruns.
@@ -511,6 +518,14 @@ The output route decides how many channels the device takes: on the Mac, six whe
 - **Cause:** SDK 21's asynchronous interface to the hardware decoder: a manager (`HardwareOpusDecoderManagerType`, with a system event, a decoder count and an I/O buffer count) owns decoders (`InitializeHardwareOpusDecoder` with a manager). The game enqueues one packet per call (`EnqueueOpusDataToHardwareOpusDecoder`, Nintendo's 8-byte header and the packet, as `DecodeOpusInterleaved` takes it; it expects all of it consumed), calls `ExecuteHardwareOpusDecoderDecoding` once per audio frame, dequeues finished frames (`DequeuePcmInterleavedDataFromHardwareOpusDecoder`) as many as the completed count, and reads the waiting / executing / completed counts and the free I/O buffers. It tells an initialized manager by the struct's first word.
 - **Fix:** `hle_codec.c` keeps the manager in host state (its pointer in that first word) and decodes with the `sdk`'s software `OpusDecoder`: Enqueue queues the packet and takes an I/O buffer, Execute decodes every waiting packet on the caller's thread and signals the event, Dequeue hands back a frame and its buffer. So a request is never "executing". A packet the decoder refuses completes as 20 ms of silence, with a red line. `ResetHardwareOpusDecoder` and `FinalizeHardwareOpusDecoder` serve both interfaces.
 - **Found on:** Xenoblade Chronicles 2, Nintendo Switch 2 Edition (`0400E95004038001`) (SDK 21.4.4: a mono manager of 128 decoders and 255 I/O buffers, a stereo one of 72 and 160, 48 kHz, 20 ms frames); [Star Fox](../../dm/games/0400E88025B1A000/README.md) (the same figures).
+
+### Hardware Opus decoder manager count getters
+
+- **Symptom:** `SIGSEGV` inside `nn::codec::GetHardwareOpusDecoderManagerUsingIoBufferCount` (`subsdk0+0x2d7b24`, `x0=0x4d55545a` `MUTZ`) seconds after audio setup begins.
+- **Cause:** `hle_codec.c` stored a host `opus_mgr` pointer in the first word of guest `HardwareOpusDecoderManagerType` (whose first field is a `pthread_mutex_t` starting with `0x4d55545a`) and hooked `GetHardwareOpusDecoderManagerFreeIoBufferCount`, but did not hook the sibling count getters (`TotalIoBufferCount`, `UsingIoBufferCount`, `TotalDecoderResourceCount`, `FreeDecoderResourceCount`, `UsingDecoderResourceCount`). Calling any of them ran the guest SDK code on the host struct and dereferenced the mutex magic as a pointer.
+- **Fix:** `hle_codec.c` stores `dec_total` in `opus_mgr` and hooks all five remaining `HardwareOpusDecoderManager` count getters via `HLE_FORCE`.
+- **Check:** `dm/host/tests/t_codec_opus.c` verifies all six count getters across manager init, decoder init/finalize, enqueue, execute and dequeue.
+- **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`, SDK 20.5.7).
 
 ### One key for the two forms of the Opus decoder
 

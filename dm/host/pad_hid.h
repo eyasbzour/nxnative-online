@@ -1,6 +1,7 @@
 // Raw HID gamepads that GameController does not list (an 8BitDo in its own mode: a Bluetooth HID gamepad macOS pairs, GitHub issue #637): one device's buttons, hat and axes
 // as HID reports them, turned into Switch buttons and sticks. Pure, so tests/t_pad_hid.c checks it without a controller; pad_hid_mac.h reads the devices.
-// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y). The default map is 8BitDo's D-input numbering (HID button usages 1 A, 2 B, 4 X,
+// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y); with DM_PAD_LETTERS (dm_input.h) the default and Xbox 360 maps go by an Xbox
+// pad's letters (A bottom, B right, X left, Y top), while Nintendo's report and the Switch wired layout (pad_hid_switch_wired_map) keep the Switch's, which their letters are. The default map is 8BitDo's D-input numbering (HID button usages 1 A, 2 B, 4 X,
 // 5 Y, 7 / 8 LB / RB, 9 / 10 LT / RT, 11 select, 12 start, 14 / 15 stick clicks, by Xbox labels); DM_HID_MAP=A=2,B=1,… replaces entries, DM_HID_LOG=1 logs each usage pressed.
 // Sticks: X / Y left, Z / Rz right (Rx / Ry on a device without Z); analog triggers (Brake / Accelerator) press ZL / ZR past half.
 // Wrapped unsigned axes (Logical Max encoded as signed -1, exposed by IOHID as -1..0 on multi-bit fields) recover their unsigned range from the field's bit width (pad_hid_norm_bits).
@@ -72,9 +73,8 @@ static enum pad_hid_layout pad_hid_layout_for(int nin, int vid, int pid, const u
 static inline int pad_dupes_want(int n, int listed, int read, int due) { return n < 2 || n <= listed ? 0 : read || due ? 1 : -1; }
 
 // DM_HID_MAP: comma-separated NAME=usage entries over the layout's map (an unknown name or a usage past 32 is skipped). Nintendo's report 0x3F uses
-// usages 1 B, 2 A, 3 Y, 4 X, 5 / 6 L / R, 7 / 8 ZL / ZR, 9 minus, 10 plus, 11 / 12 stick clicks, 13 Home, 14 Capture. ab_xbox (DM_PAD_AB=xbox) swaps A and B of every layout
-// before those entries apply, so A is the bottom button as on Xbox and PlayStation, a Nintendo pad's too (pad_apple.h dm_pad_face_ab does the same).
-static void pad_hid_init(pad_hid *h, const char *map, enum pad_hid_layout layout, int ab_xbox) {
+// usages 1 B, 2 A, 3 Y, 4 X, 5 / 6 L / R, 7 / 8 ZL / ZR, 9 minus, 10 plus, 11 / 12 stick clicks, 13 Home, 14 Capture.
+static void pad_hid_init(pad_hid *h, const char *map, enum pad_hid_layout layout) {
     static const uint8_t default_map[16] = {2, 1, 5, 4, 14, 15, 7, 8, 9, 10, 12, 11};
     const uint8_t *button_map = default_map;
     switch (layout) {
@@ -85,7 +85,9 @@ static void pad_hid_init(pad_hid *h, const char *map, enum pad_hid_layout layout
     }
     memset(h, 0, sizeof *h); h->hat = -1; h->layout = layout;
     memcpy(h->map, button_map, sizeof h->map);
-    if (ab_xbox) { uint8_t a = h->map[0]; h->map[0] = h->map[1]; h->map[1] = a; }
+    if ((layout == PAD_HID_DEFAULT || layout == PAD_HID_X360) && dm_pad_letters()) {   // by an Xbox pad's letters: A and B, X and Y trade usages (DM_HID_MAP still replaces them)
+        uint8_t t = h->map[0]; h->map[0] = h->map[1]; h->map[1] = t; t = h->map[2]; h->map[2] = h->map[3]; h->map[3] = t;
+    }
     for (int a = 0; a < PH_AXES; a++) h->axis[a] = a >= PH_BRAKE ? -1 : 0;
     for (const char *s = map; s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "") {
         const char *eq = strchr(s, '='), *end = strchr(s, ','); if (!eq || (end && eq > end)) continue;

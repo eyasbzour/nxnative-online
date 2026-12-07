@@ -645,10 +645,10 @@ int main(void) { @autoreleasepool {
     assert(motion_samples == 6 && fabsf(motion_acc[0] - 1) < 1e-6f);
     assert(fabsf(motion_rot[1] - 100 * n->unit.cal.gyro_scale[0] * (float)M_PI / 180) < 1e-6f);
     // A map survives the automatic switch to full mode; Home and Capture still address usages 13 and 14.
-    pad_hid_init(&n->st, "A=1,B=2,X=13,Y=14", PAD_HID_NINTENDO, 0); n->st.buttons = 1u << 1 | 1u << 12 | 1u << 13;
+    pad_hid_init(&n->st, "A=1,B=2,X=13,Y=14", PAD_HID_NINTENDO); n->st.buttons = 1u << 1 | 1u << 12 | 1u << 13;
     uint64_t mapped = pad_hid_buttons(&n->st); assert(mapped == (DM_BTN_B | DM_BTN_X | DM_BTN_Y));
     r[4] = 0x30; push_report(nano, r, 49); assert(n->pro_m == mapped);
-    pad_hid_init(&n->st, NULL, PAD_HID_NINTENDO, 0);
+    pad_hid_init(&n->st, NULL, PAD_HID_NINTENDO);
     player = 0; hidpad_lights(n, 0); assert(nouts == 10 && outs[9][1] == JC1_SUB_LEDS && outs[9][2] == 0x01);   // player 1 once it joins
     hidpad_lights(n, 0); assert(nouts == 10);                                                                    // sent once
     player = -1;
