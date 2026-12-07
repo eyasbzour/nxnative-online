@@ -43,8 +43,8 @@ jobs:
         run: |
           mkdir -p logs
           make -C dm/host/tests GAME="$GAME" -j3 run 2>&1 | tee logs/host-tests.log
-      - name: Nextendo strict certificate checks (pinned OpenSSL)
-        run: make -C dm/host/tests GAME="$GAME" nextendo-x509 2>&1 | tee logs/nextendo-x509.log
+      - name: Nextendo strict certificate checks and routes (pinned OpenSSL, loopback TLS)
+        run: make -C dm/host/tests GAME="$GAME" nextendo-x509 nextendo-routes 2>&1 | tee logs/nextendo-x509.log
       - name: ThreadSanitizer (audio, HID and guest memory)
         run: |
           make -C dm/host/tests GAME="$GAME" -j3 tsan memory-tsan 2>&1 | tee logs/tsan.log

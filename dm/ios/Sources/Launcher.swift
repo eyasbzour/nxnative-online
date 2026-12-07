@@ -193,6 +193,9 @@ private struct LauncherView: View {
                         clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
                     )
                 }
+                if dm_nextendo_built() {   // an app built with --nextendo: the Online section (LauncherNextendo.swift)
+                    Box { NextendoRows(fixed: m.fixed.contains("DM_NETWORK")) }
+                }
                 if PrewarmManifestUpdate.available || PrewarmUpload.available {
                     Box {
                         if PrewarmManifestUpdate.available { PrewarmManifestRow() }
@@ -316,13 +319,14 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return false }
     let model = LauncherModel(file.settings)
     gameMenuModel = model   // the in-game menu shows and saves the same choices (GameMenu.swift)
-    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false }
+    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); NextendoOnline.finish(fixed: model.fixed); return false }
     let parent = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()
     var host: UIViewController?
     let view = LauncherView(m: model) {
         guard let h = host else { return }
         model.apply()
         LanPlay.finish()
+        NextendoOnline.finish(fixed: model.fixed)   // after the LAN play row: Play online on Nextendo decides DM_NETWORK
         host = nil
         h.dismiss(animated: false) { done() }
     }

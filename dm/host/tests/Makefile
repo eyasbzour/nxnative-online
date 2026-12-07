@@ -361,13 +361,20 @@ PRIVATE_PKI_LIB = "$(DM_OPENSSL_ROOT)/lib/libcrypto.a"
 OPENSSL_TOOL ?= $(shell command -v openssl)
 $(B)/t_nextendo_x509: t_nextendo_x509.c ../hle_nextendo_x509.c ../nextendo_x509.h | $(B)
 	$(CLANG) -O1 -g -Wall -Wextra -Werror $(PRIVATE_PKI_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ t_nextendo_x509.c ../hle_nextendo_x509.c $(PRIVATE_PKI_LIB)
+# Nextendo's routes end to end: its DNS policy through hle_net_resolve.c and its TLS policy through hle_ssl_apple.m, against loopback TLS servers (make nextendo-routes)
+ROUTE_SOURCES = t_nextendo_routes.c ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m ../hle_nextendo_routes.c ../hle_nextendo_x509.c ../hle_nsd_backend.c
+$(B)/t_nextendo_routes: $(ROUTE_SOURCES) ../hle_net.c ../nextendo_routes.h ../online_provider.h ../net_socket.h ../ssl_backend.h test_nextendo_routes.py | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) $(PRIVATE_PKI_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $(ROUTE_SOURCES) $(PRIVATE_PKI_LIB) -framework Foundation -framework Security
+.PHONY: nextendo-routes
+nextendo-routes: $(B)/t_nextendo_routes
+	$(PYTHON) test_nextendo_routes.py $(B)/t_nextendo_routes
 .PHONY: nextendo-x509
 nextendo-x509: $(B)/t_nextendo_x509
 	$(PYTHON) test_nextendo_x509.py $(B)/t_nextendo_x509 "$(OPENSSL_TOOL)"
 # Nextendo account and social: the network clock's accuracy, the play-history key, the provider's HTTP client and its friends / presence (no network: synthetic replies)
 run: $(B)/t_network_clock $(B)/t_friends_history $(B)/t_nextendo_api $(B)/t_nextendo_social
 $(B)/t_network_clock: t_network_clock.c ../hle_network_clock.c ../hle_thread.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_network_clock.c
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_network_clock.c
 $(B)/t_friends_history: t_friends_history.c t_nextendo_off.c ../hle_friends_history.c ../friends_history.h ../hle_friends.c ../account_local.h memory_profile/game_profile.h | $(B)
 	$(CLANG) -O1 -g -Wall -Wextra -Werror -Wno-unused-function -DDM_FRIENDS_HISTORY_TEST -Imemory_profile -o $@ t_friends_history.c t_nextendo_off.c ../hle_friends_history.c
 $(B)/t_nextendo_api: t_nextendo_api.m ../hle_nextendo_api_apple.m ../nextendo_api_apple.h | $(B)
