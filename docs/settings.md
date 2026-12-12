@@ -3,7 +3,7 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Internal resolution](#internal-resolution), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Internal resolution](#internal-resolution), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Mute sound](#mute-sound), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Buttons by letter](#buttons-by-letter), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Online on Nextendo](#online-on-nextendo)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
@@ -28,7 +28,7 @@ Games whose speed the app controls (Breath of the Wild, Tears of the Kingdom and
 
 With **60 fps** selected, builds with verified elapsed-time clocks also offer **Variable frame rate**. A scene taking 20 ms per frame can advance at 50 fps, with each update advancing the game by 20 ms. The setting defaults to off. Movies keep their picture rate.
 
-On a Mac, a game checked at that speed (Fire Emblem Fortune's Weave, Mario & Luigi: Brothership) also offers **120 fps**. It needs a screen that shows 120 Hz, and uses more GPU and power. When frames do not fit, during movies, or on a slower screen, the game drops to 60 for a while, so it keeps its real speed. If you see the frame rate move between 60 and 120 and would rather it stayed still, choose 60.
+On a Mac, a game checked at that speed (Fire Emblem Fortune's Weave, Mario & Luigi: Brothership, TowerFall) also offers **120 fps**. It needs a screen that shows 120 Hz, and uses more GPU and power. When frames do not fit, during movies, or on a slower screen, the game drops to 60 for a while, so it keeps its real speed. If you see the frame rate move between 60 and 120 and would rather it stayed still, choose 60. TowerFall keeps aiming at 120 through late frames instead (its **Hold frames when late** is off), because its game time follows the clock.
 
 Ocarina of Time also offers **40 fps**, on the iPhone and the Mac. Each frame stays on screen for 25 ms, three refreshes of a 120 Hz screen, so motion is smoother than 30 and costs less than 60. It needs a screen that runs at 120 Hz (ProMotion): on a 60 Hz screen, in Low Power Mode, while the phone is hot, and during movies, the game runs at 30 instead (or 60 for 60-picture movies), at real speed.
 
@@ -116,6 +116,10 @@ Mac (NVN games). Sets a minimum anisotropic filtering level (**2x** to **16x**) 
 ### Game language
 
 The game's own languages. The app was packed with one of them; pick another here without repacking. A game packed from a dump or a NUP may come without its list: every language is offered then, with a note, and a game that lacks the one you pick may show another.
+
+### Mute sound
+
+Off by default. Silences the game's audio while keeping the game running at normal pace. Toggle it while playing from **Window › Mute Sound** (⌘⇧M) on the Mac or **Mute sound** in the iPhone and iPad in-game menu (which also lets other apps' music or podcasts keep playing). Your choice is remembered for the next start; `DM_AUDIO_MUTE` in `env.txt` or the launch environment still takes precedence.
 
 ### Custom viewport
 
@@ -270,7 +274,7 @@ Built in the background while playing instead, the stand-ins took an iPhone 17 P
 
 ### Startup shader limit
 
-Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Even with **No limit**, live launches prepare your device's own list (`pso_user.tsv`) first, stop early under OS memory pressure or low iOS memory headroom, and promote skipped shaders built during play into your device's list for the next launch. Choosing a lower limit (such as `6000`) adds a fixed row cap on top of that guard. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
+Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen when **Metal 4 pipelines** or the pipeline archive is off (`MTLDevice` path). Defaults to **No limit** (`0`). Even with **No limit**, live launches on that path prepare your device's own list (`pso_user.tsv`) first, stop early under OS memory pressure or low memory headroom, and promote skipped shaders built during play into your device's list for the next launch. Choosing a lower limit (such as `6000`) adds a fixed row cap on top of that guard. With **Metal 4 pipelines** and a writable pipeline archive, startup only checks the archive index and compiles missing rows to disk without holding pipelines in memory, so this limit is not needed and does not cap archive compilation. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
 
 - **When to change it:** set a limit (for example `6000`) on tighter-memory devices when a large community prewarm list makes startup slow or pushes the app into out-of-memory crashes.
 - **Cost:** lowering the limit shortens startup and uses less upfront memory, at the cost of compiling skipped shaders while playing (stutters until your device's list grows).
@@ -355,13 +359,13 @@ Each time the game starts, with or without cloud saves, the save it starts from 
 
 On the iPhone and iPad the gear starts at the top centre of the touch controls. Tap it to open the menu or drag it within the safe area; dropping it near the top centre snaps it back to the default slot, and dropping it where it would overlap a touch control returns it to its previous position. The app remembers the position per game and temporarily uses the top centre if that spot would overlap a control in the current layout. [Menu button](#menu-button) controls its visibility, including when a controller is connected.
 
-The menu holds **Console mode**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch controls** (**Size**, **Opacity**, **Swap A/B and X/Y**, per-layout **Left stick** / **D-pad** / **Right stick** toggles, and **Reset** when changed; hidden in Tap or while a physical controller or keyboard is connected), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start (and **Reset to tested defaults** followed by **Play** clears touch-control customizations too); a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
+The menu holds **Console mode**, **Mute sound**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Tap** (no controls and every touch to the game, in handheld mode), **Touch controls** (**Size**, **Opacity**, **Swap A/B and X/Y**, **Left stick** / **D-pad** / **Right stick** / **L3 / R3** toggles, and **Reset** when changed; hidden in Tap or while a physical controller or keyboard is connected), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start (and **Reset to tested defaults** followed by **Play** clears touch-control customizations too); a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
 
 Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen.
 
 ## Prewarm contributions
 
-Apps packed with a contribution inbox show **Contribute prewarm lists automatically** in settings. It is on by default. Turn it off there or in the iPhone and iPad's in-game gear menu. When the game starts, and when the iPhone or iPad app becomes active again, the app checks the game's `pso_user.tsv` and sends a changed list with the game title ID and version to the nxnative inbox. The upload runs in the background, and maintainers review the lists before using them. [Prewarm lists](development.md#prewarm-lists)
+Apps packed with a contribution inbox show **Contribute prewarm lists automatically** in settings. It is on by default. Turn it off there or in the iPhone and iPad's in-game gear menu. When the game starts, and when the iPhone or iPad app becomes active again, the app checks the game's `pso_user.tsv`; when it has changed, it downloads the latest prewarm list from GitHub, compares it, and sends only added rows with the game title ID and version to the nxnative inbox (skipping the upload when none are new). The upload runs in the background, and maintainers review the lists before using them. [Prewarm lists](development.md#prewarm-lists)
 
 ## TV
 
@@ -378,8 +382,9 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
 | Internal resolution | `DM_RESCALE` | `0.5` to `1.0` (the variable takes up to `2.0`) |
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
-| TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` |
+| TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
 | Game language | `DM_LANG` | a language code, such as `ja` |
+| Mute sound | `DM_AUDIO_MUTE` | `1` muted, `0` unmuted |
 | Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
 | Pause when the game window loses focus (Mac) | `DM_PAUSE_ON_FOCUS_LOSS` | `1` on, `0` off |
 | Screen (Mac) | `DM_SCREEN` | the screen the window opens and goes fullscreen on: its display ID (`NSScreenNumber`), `#<n>` for its 0-based index in macOS's screen list (`#0` the main one), or a part of its name, any case (`DELL`); unset, macOS places it |

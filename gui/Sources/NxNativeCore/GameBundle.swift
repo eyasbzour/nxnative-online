@@ -178,13 +178,29 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
     }
 
     /// Scans one or more directories (recursively up to `maxDepth`, without descending into `.app` bundles)
-    /// for nxnative Mac apps.
-    public static func discover(in directories: [URL], maxDepth: Int = 3) -> [GameBundle] {
+    /// for nxnative Mac apps. Stops at directory boundaries when `isCancelled` returns `true`.
+    public static func discover(
+        in directories: [URL],
+        maxDepth: Int = 3,
+        isCancelled: (() -> Bool)? = nil
+    ) -> [GameBundle] {
+        discover(in: directories, maxDepth: maxDepth, onDirectoryVisit: nil, isCancelled: isCancelled)
+    }
+
+    static func discover(
+        in directories: [URL],
+        maxDepth: Int = 3,
+        onDirectoryVisit: ((URL) -> Void)?,
+        isCancelled: (() -> Bool)? = nil
+    ) -> [GameBundle] {
         var seenPaths = Set<String>()
+        var seenRoots = Set<String>()
         var found: [GameBundle] = []
 
         func scan(_ dir: URL, depth: Int) {
-            guard depth <= maxDepth else { return }
+            guard depth <= maxDepth, isCancelled?() != true else { return }
+            onDirectoryVisit?(dir)
+            if isCancelled?() == true { return }
             let fm = FileManager.default
             guard let children = try? fm.contentsOfDirectory(
                 at: dir,
@@ -193,6 +209,7 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             ) else { return }
 
             for child in children {
+                if isCancelled?() == true { return }
                 let path = child.standardizedFileURL.path
                 if child.pathExtension.lowercased() == "app" {
                     if !seenPaths.contains(path), let game = GameBundle.inspect(appURL: child) {
@@ -210,17 +227,19 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         }
 
         for dir in directories {
+            if isCancelled?() == true { return [] }
+            let path = dir.standardizedFileURL.path
             if dir.pathExtension.lowercased() == "app" {
-                let path = dir.standardizedFileURL.path
                 if !seenPaths.contains(path), let game = GameBundle.inspect(appURL: dir) {
                     seenPaths.insert(path)
                     found.append(game)
                 }
-            } else {
+            } else if seenRoots.insert(path).inserted {
                 scan(dir, depth: 0)
             }
         }
 
+        if isCancelled?() == true { return [] }
         return found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 

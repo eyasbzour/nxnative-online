@@ -110,7 +110,8 @@ jobs:
               if is_gui_only_file(p) or is_pure_doc_file(p) or p == 'README.md': return True
               if p in other_workflows or p in ('pyproject.toml', '.clang-tidy', '.gitignore'): return True
               if p.startswith('.github/requirements/'): return True
-              if p.startswith(('docs/', 'scripts/', 'dm/tools/', 'dm/ios/')): return True
+              if p.startswith(('docs/', 'scripts/', 'dm/ios/')): return True
+              if p.startswith('dm/tools/') and p not in ('dm/tools/gen_arm32_bridges.py', 'dm/tools/arm32_xlate.c'): return True
               if p.startswith('dm/mac/') and p != 'dm/mac/min_os.mk': return True
               if p.startswith('dm/gfx/tests/') and p.endswith('.py'): return True
               if p.startswith('dm/gfx/tools/') and p.endswith('.py') and p not in ('dm/gfx/tools/host_msl.py', 'dm/gfx/tools/own_compilers.py'):

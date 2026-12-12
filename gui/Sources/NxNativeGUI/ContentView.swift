@@ -720,7 +720,17 @@ struct ContentView: View {
                 .controlSize(.small)
             }
 
-            if state.games.isEmpty {
+            if state.games.isEmpty && state.isScanningLibrary {
+                GroupBox {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("Scanning for built Mac games…")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                }
+            } else if state.games.isEmpty {
                 GroupBox {
                     VStack(spacing: 8) {
                         Image(systemName: "square.grid.2x2")
@@ -749,6 +759,7 @@ struct ContentView: View {
                         SimpleGameCard(
                             game: game,
                             isRunning: state.runningGameIDs.contains(game.id),
+                            isRebuilding: rebuilding,
                             freshness: state.freshness[game.id],
                             canClean: !state.isBuildBusy && state.cleanableBuildFolder(for: game) != nil,
                             canRebuild: !state.runningGameIDs.contains(game.id) && !rebuilding && !queued,
@@ -899,7 +910,7 @@ struct ContentView: View {
         panel.allowsMultipleSelection = true
         panel.allowedContentTypes = [.applicationBundle]
         if panel.runModal() == .OK {
-            for url in panel.urls { _ = state.addAppBundle(at: url) }
+            _ = state.addAppBundles(at: panel.urls)
         }
     }
 
@@ -947,6 +958,7 @@ struct ContentView: View {
 private struct SimpleGameCard: View {
     let game: GameBundle
     let isRunning: Bool
+    let isRebuilding: Bool
     let freshness: AppFreshness?
     let canClean: Bool
     let canRebuild: Bool
@@ -1016,6 +1028,7 @@ private struct SimpleGameCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(isRebuilding)
                 }
 
                 Button(action: onConfigure) {
@@ -1034,10 +1047,12 @@ private struct SimpleGameCard: View {
         )
         .shadow(color: .black.opacity(isHovering ? 0.12 : 0.05), radius: isHovering ? 6 : 3, y: 2)
         .onHover { isHovering = $0 }
-        .onTapGesture(count: 2) { onPlay() }
+        .onTapGesture(count: 2) {
+            if !isRebuilding { onPlay() }
+        }
         .onTapGesture(count: 1) { onConfigure() }
         .contextMenu {
-            Button("Play", action: onPlay).disabled(isRunning)
+            Button("Play", action: onPlay).disabled(isRunning || isRebuilding)
             if isRunning { Button("Stop", role: .destructive, action: onStop) }
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)

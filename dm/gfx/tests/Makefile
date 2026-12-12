@@ -310,7 +310,7 @@ t_thread_rt: t_thread_rt.c ../nvn/nvn_rt.h
 	clang -O1 -Wall -o $@ t_thread_rt.c
 t_link_drain: t_link_drain.c ../nvn/nvn_link_drain.h ../nvn/nvn_link_latch.h
 	clang -O1 -Wall -o $@ t_link_drain.c
-t_link_latch_cb: $(OBJ_DIR)/t/t_link_latch_cb.m.o $(MTL_T_OBJ)
+t_link_latch_cb: $(OBJ_DIR)/t/t_link_latch_cb.m.o $(OBJ_DIR)/t/t_link_ticks_screen.c.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_link_latch: t_link_latch.c ../nvn/nvn_link_latch.h
 	clang -O1 -Wall -o $@ t_link_latch.c
@@ -430,6 +430,9 @@ t_file_wire: $(OBJ_DIR)/t/t_file_wire.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_gpu_only_addr: $(OBJ_DIR)/t/t_gpu_only_addr.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_sparse_seg: $(OBJ_DIR)/t/t_sparse_seg.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_sparse_seg: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pool_chunks: $(OBJ_DIR)/t/t_pool_chunks.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
@@ -631,6 +634,12 @@ check_t_rast_discard: t_rast_discard
 t_cpu_storage: $(OBJ_DIR)/t/t_cpu_storage.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_cpu_storage: RUN_ENV = MTL_DEBUG_LAYER=1
+t_wt_fallback: $(OBJ_DIR)/t/t_wt_fallback.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_wt_fallback
+check_t_wt_fallback: t_wt_fallback   # the staging on; the staging off, every write the storage's
+	MTL_DEBUG_LAYER=1 ./t_wt_fallback 1
+	DM_NVN_WT_SUBREGION=0 MTL_DEBUG_LAYER=1 ./t_wt_fallback 0
 t_copy_missing: $(OBJ_DIR)/t/t_copy_missing.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_copy_missing
@@ -941,6 +950,13 @@ t_clear_tex: $(OBJ_DIR)/t/t_clear_tex.m.o $(MTL_T_OBJ)
 .PHONY: check_t_clear_tex
 check_t_clear_tex: t_clear_tex
 	MTL_DEBUG_LAYER=1 ./t_clear_tex
+t_nvn_d24s8_copy: $(OBJ_DIR)/t/t_nvn_d24s8_copy.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_nvn_d24s8_copy
+check_t_nvn_d24s8_copy: t_nvn_d24s8_copy
+	@for enc in 0 1; do \
+	    DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 ./t_nvn_d24s8_copy || exit $$?; \
+	done
 t_attachment_capacity: $(OBJ_DIR)/t/t_attachment_capacity.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_attachment_capacity
@@ -1060,6 +1076,8 @@ check_t_image_type: RUN_ENV = MTL_DEBUG_LAYER=1
 t_image_srgb: $(OBJ_DIR)/t/t_image_srgb.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_image_srgb: RUN_ENV = MTL_DEBUG_LAYER=1
+t_texinfo_view: $(OBJ_DIR)/t/t_texinfo_view.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_stencil_view: $(OBJ_DIR)/t/t_stencil_view.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_stencil_view: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1121,6 +1139,16 @@ check_t_vk_argbuf: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 t_vk_renderdragon: $(OBJ_DIR)/vk/t/t_vk_renderdragon.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_renderdragon: RUN_ENV = MTL_DEBUG_LAYER=1
+# Runtime SPIR-V -> MSL fallback (vk_spirv.cpp + vendored SPIRV-Cross): graphics, push constants, dual-source, compute, multi-entry, fix_strides.
+SPIRV_CROSS_LIB = ../../host/gen/spirv_cross/libspirv_cross.a
+$(SPIRV_CROSS_LIB): host_msl_force
+	$(MAKE) -C ../../host gen/spirv_cross/libspirv_cross.a GAME=$(GAME)
+$(OBJ_DIR)/vk/vk_spirv.cpp.o: ../vk/vk_spirv.cpp ../vk/vk_spirv.h
+	@mkdir -p $(dir $@)
+	$(CCACHE) clang++ $(CFLAGS) -std=c++17 -I../../third_party/spirv-cross -c $< -o $@
+t_vk_spirv: $(OBJ_DIR)/vk/t/t_vk_spirv.m.o $(OBJ_DIR)/vk/vk_spirv.cpp.o $(SPIRV_CROSS_LIB) $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ -lc++ $(FW)
+check_t_vk_spirv: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 # Float32 missing components retain float padding through integer shader inputs.
 t_float_pad: $(OBJ_DIR)/t/t_float_pad.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1374,6 +1402,16 @@ check_t_b2t_snap: t_b2t_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
+
+# Submit-time compute storage-buffer snapshots (DM_NVN_SB_SNAP, issue #3983)
+t_sb_snap: $(OBJ_DIR)/t/t_sb_snap.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_sb_snap
+check_t_sb_snap: t_sb_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_ENC_THREAD=0 ./t_sb_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_sb_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

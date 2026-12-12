@@ -927,5 +927,192 @@ class Patches(unittest.TestCase):
         for bad in (dict(rule, reviewed=[]), dict(rule, locate=None), dict(rule, anchor=''), {k: v for k, v in rule.items() if k != 'reviewed'}):
             with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], lambda _: None)
 
+    def test_fps_60_validation_and_trampoline_emission(self):
+        # fps_60 MATCH_CUTS reject PC-relative old/new instructions and interior branch targets, and compile
+        # into register/flag-preserving patch-area trampolines gated by TIMING_PAGE (FPS_CUT_MODE in fixups.tsv).
+        import subprocess
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+
+        # An equal-length multi-word cut and a one-word cut with a longer replacement.
+        old_pair = (0x52940ac9, 0x72a03f89)  # mov w9, #0xa056; movk w9, #0x1fc, lsl #16 (33,333,334)
+        new_pair = (0x528a0569, 0x72a01fc9)  # mov w9, #0x502b; movk w9, #0xfe, lsl #16  (16,666,667)
+        old_sel = 0x320003e2  # orr w2, wzr, #1
+        new_sel = (0x52800002, NOP)  # mov w2, #0; nop
+        img = image({
+            0x100: [NOP, old_pair[0], old_pair[1], RET],
+            0x200: [old_sel, RET],
+            0x300: [0x14000002, old_pair[0], old_pair[1], RET],  # b +8 targets interior word (+8) of cut at +4
+        })
+        mod = Image(img, 0x2000)
+        fp1, fp2, fp3 = mod.fingerprint(0x100), mod.fingerprint(0x200), mod.fingerprint(0x300)
+
+        old_pair_hex = struct.pack('<2I', *old_pair).hex()
+        new_pair_hex = struct.pack('<2I', *new_pair).hex()
+        old_sel_hex = struct.pack('<I', old_sel).hex()
+        new_sel_hex = struct.pack('<2I', *new_sel).hex()
+
+        # Validation: rejects non-bool, alias_only+fps_60, PC-relative original or replacement, and interior branch target.
+        for bad in (
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': 1, 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'alias_only': True, 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, '01000014', new_sel_hex, 'r')]},  # b +4 in original
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '01000014', 'r')]},  # b +4 in replacement
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '', 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '02', 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
+        ):
+            with self.assertRaises(ValueError):
+                validate(bad)
+
+        bad_interior = {'name': 'f', 'size': 16, 'fingerprints': [fp3], 'fps_60': True,
+                        'cuts': [(4, old_pair_hex, new_pair_hex, 'interior')]}
+        with self.assertRaisesRegex(MatchError, 'interior'):
+            mod.match_patch(bad_interior)
+
+        rule = {
+            'name': 'synthetic 60 Hz scheduler',
+            'fps_60': True,
+            'functions': [
+                {'size': 16, 'fingerprints': [fp1], 'cuts': [(4, old_pair_hex, new_pair_hex, 'init period')]},
+                {'size': 8, 'fingerprints': [fp2], 'cuts': [(0, old_sel_hex, new_sel_hex, 'select period')]},
+            ],
+        }
+        fps_offs = set()
+        got = resolve(img, 0x2000, [rule], lambda _: None, fps_60=fps_offs)
+        self.assertEqual([c[0] for c in got], [0x104, 0x200])
+        self.assertEqual(fps_offs, {0x104, 0x200})
+
+        # End-to-end patch_nso.py CLI run: emits FPS_CUT_MODE on TIMING_PAGE and exact trampolines.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nso_hdr = bytearray(0x100)
+            nso_hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', nso_hdr, 0x10, 0x100, 0, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)
+            struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)
+            nso_hdr[0x40:0x50] = bytes.fromhex('cc' * 16)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
+            gid = '0100000000000097'
+            pdir = root / 'profiles' / gid; pdir.mkdir(parents=True)
+            (pdir / 'patches.py').write_text(f'MATCH_CUTS = {{"main": [{rule!r}]}}\n')
+            out = root / 'out'; out.mkdir()
+            env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
+            r = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out), 'main'],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            hdr = dict(line[2:].split('\t', 1) for line in (out / 'main.fixups.tsv').read_text().splitlines() if line.startswith('# '))
+            ko, ks = int(hdr['KEY_PAGE_OFF'], 16), int(hdr['KEY_PAGE_SIZE'], 16)
+            po, fcm = int(hdr['PATCH_OFF'], 16), int(hdr['FPS_CUT_MODE'], 16)
+            self.assertEqual(fcm, ko + ks)
+            self.assertLess(fcm, po)
+
+            patched = (out / 'main.patched.bin').read_bytes()
+            md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            # Check both sites branch to patch-area trampolines (with NOP in the second word of the 8-byte cut).
+            for site, nwords, new_ws, orig_ws in (
+                (0x104, 2, new_pair, old_pair),
+                (0x200, 1, new_sel, (old_sel,)),
+            ):
+                site_ins = list(md.disasm(patched[site:site + 4 * nwords], site))
+                self.assertEqual(site_ins[0].mnemonic, 'b')
+                if nwords == 2:
+                    self.assertEqual(site_ins[1].mnemonic, 'nop')
+                target = int(site_ins[0].op_str.lstrip('#'), 16)
+                self.assertGreaterEqual(target, po)
+                n_tramp = 6 + len(new_ws) + 2 + len(orig_ws)
+                tramp = list(md.disasm(patched[target:target + 4 * n_tramp], target))
+                self.assertEqual([i.mnemonic for i in tramp[:5]], ['str', 'adrp', 'ldrb', 'cbz', 'ldr'])
+                self.assertEqual(tramp[1].op_str, f'x16, #{fcm:#x}')
+                self.assertEqual(struct.unpack_from(f'<{len(new_ws)}I', patched, target + 20), new_ws)
+                orig_at = target + (6 + len(new_ws)) * 4
+                self.assertEqual(tramp[3].op_str, f'w16, #{orig_at:#x}')
+                self.assertEqual(struct.unpack_from(f'<{len(orig_ws)}I', patched, orig_at + 4), orig_ws)
+                # Both branches return to site + 4 * nwords.
+                ret_addr = f'#{site + 4 * nwords:#x}'
+                self.assertEqual((tramp[5 + len(new_ws)].mnemonic, tramp[5 + len(new_ws)].op_str), ('b', ret_addr))
+                self.assertEqual((tramp[-1].mnemonic, tramp[-1].op_str), ('b', ret_addr))
+
+            changed_txt = (out / 'main.changed.tsv').read_text()
+            self.assertIn('0x104\t0x8\n', changed_txt)
+            self.assertIn('0x200\t0x4\n', changed_txt)
+
+    def test_multi_import_calls_anchor(self):
+        # A tuple of imported symbols intersects their callers and passes the first symbol's call offsets to find().
+        def build(funcs):
+            out = image(funcs)
+            struct.pack_into('<i', out, 0x24, 0x2100 - 0x20)
+            for i, (tag, value) in enumerate(((20, 7), (23, 0x2200), (2, 48), (6, 0x2300), (5, 0x2400), (0, 0))):
+                struct.pack_into('<qQ', out, 0x2100 + i * 16, tag, value)
+            names = [b'_ZN1a1fEv', b'_ZN1a1gEv']
+            strtab = bytearray(b'\0')
+            for idx, (sym, plt, slot) in enumerate(zip(names, (0x1800, 0x1820), (0x2500, 0x2508)), 1):
+                name_off = len(strtab)
+                strtab += sym + b'\0'
+                struct.pack_into('<QQq', out, 0x2200 + (idx - 1) * 24, slot, (idx << 32) | 1026, 0)
+                struct.pack_into('<I', out, 0x2300 + idx * 24, name_off)
+                lo = slot & 0xfff
+                struct.pack_into('<4I', out, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
+            out[0x2400:0x2400 + len(strtab)] = strtab
+            return out
+
+        bl = lambda pc, target: B(pc, target) | 0x80000000
+        # 0x100 calls only f, 0x200 calls both f and g, 0x300 calls only g.
+        img = build({
+            0x100: [bl(0x100, 0x1800), RET],
+            0x200: [MOV, bl(0x204, 0x1800), bl(0x208, 0x1820), RET],
+            0x300: [bl(0x300, 0x1820), RET],
+        })
+        seen_calls = []
+        rule = {
+            'name': 'both imports',
+            'fps_60': True,
+            'calls': ('_ZN1a1fEv', '_ZN1a1gEv'),
+            'find': lambda fn: (seen_calls.append(list(fn.calls)), [(0, 'e00317aa', 'e0031faa', 'clear')])[1],
+        }
+        fps_offs = set()
+        got = resolve(img, 0x2000, [rule], lambda _: None, fps_60=fps_offs)
+        self.assertEqual([c[0] for c in got], [0x200])
+        self.assertEqual(fps_offs, {0x200})
+        self.assertEqual(seen_calls, [[4]])
+
+        # Ambiguous intersection (two functions call both) fails closed.
+        amb = build({
+            0x100: [MOV, bl(0x104, 0x1800), bl(0x108, 0x1820), RET],
+            0x200: [MOV, bl(0x204, 0x1800), bl(0x208, 0x1820), RET],
+        })
+        with self.assertRaisesRegex(MatchError, '2 functions call _ZN1a1fEv and _ZN1a1gEv'):
+            Image(amb, 0x2000).match_patch(rule)
+
+        # Invalid multi-import declarations are rejected by validate().
+        for bad_calls in ((), ('',), ('_ZN1a1fEv', '_ZN1a1fEv'), (123,)):
+            with self.assertRaises(ValueError):
+                validate(dict(rule, calls=bad_calls))
+
+    def test_image_anchored_cut_locate(self):
+        img = image({0x200: [MOV, RET]})
+        rule = {'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}
+        got = resolve(img, 0x2000, [rule], lambda _: None)
+        self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
+
+        # Must return a verified unwind function start and a (start, cuts) pair.
+        for bad_fn, pat in (
+            (lambda m: 0x200, 'must return'),
+            (lambda m: (0x204, [(0, 'c0035fd6', '1f2003d5', 'bad')]), 'not a verified unwind function'),
+            (lambda m: (0x200, []), 'no cuts'),
+        ):
+            with self.assertRaisesRegex(MatchError, pat):
+                Image(img, 0x2000).match_patch({'name': 'bad', 'locate': bad_fn})
+
+        # Malformed declarations are rejected by validate().
+        for bad_rule in (
+            {'name': '', 'locate': lambda m: (0x200, [])},
+            {'name': 'bad', 'locate': None},
+            {'name': 'bad', 'locate': lambda m: (0x200, []), 'cuts': []},
+        ):
+            with self.assertRaises(ValueError):
+                validate(bad_rule)
+
 
 if __name__ == '__main__': unittest.main()

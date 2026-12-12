@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import shutil
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -29,6 +30,30 @@ class SdkExports(unittest.TestCase):
             with mock.patch.object(ns, 'exports', fake_exports):
                 got = ns.sdk_exports(str(self.exefs(*names)))
             self.assertEqual(seen, want); self.assertEqual(got, {m + '_sym' for m in want})
+
+    def test_elf32_dynsyms_and_defined(self):
+        # Minimal synthetic ELF32 MOD0 image: header -> MOD0 -> Elf32_Dyn -> Elf32_Sym -> strtab
+        strtab_bytes = b'\0nvnBootstrapLoader\0nnMain\0'
+        off_imp = 1
+        off_exp = strtab_bytes.index(b'nnMain')
+        mod0_off = 0x10
+        dyn_off = 0x40
+        sym_off = 0x80
+        str_off = 0xc0
+        img = bytearray(0x100)
+        struct.pack_into('<I', img, 4, mod0_off)
+        img[mod0_off:mod0_off + 4] = b'MOD0'
+        struct.pack_into('<i', img, mod0_off + 4, dyn_off - mod0_off)
+        # Elf32_Dyn: DT_SYMTAB(6), DT_STRTAB(5), DT_SYMENT(11)=16, DT_NULL(0)
+        for idx, (t, v) in enumerate([(6, sym_off), (5, str_off), (11, 16), (0, 0)]):
+            struct.pack_into('<iI', img, dyn_off + idx * 8, t, v)
+        # Elf32_Sym[1]: undefined global import; Elf32_Sym[2]: defined global export
+        struct.pack_into('<IIIBBH', img, sym_off + 16, off_imp, 0, 0, (1 << 4), 0, 0)
+        struct.pack_into('<IIIBBH', img, sym_off + 32, off_exp, 0x1234, 0x40, (1 << 4) | 2, 0, 1)
+        img[str_off:str_off + len(strtab_bytes)] = strtab_bytes
+        raw = bytes(img)
+        self.assertEqual(ns.dynsyms(raw), [('nvnBootstrapLoader', False, 1), ('nnMain', True, 1)])
+        self.assertEqual(ns.defined(raw), {'nnMain': (0x1234, 0x40)})
 
 
 if __name__ == '__main__':
