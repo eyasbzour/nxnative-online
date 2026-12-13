@@ -957,7 +957,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `engine`**, runtime, kept: a read-only diagnostic for bringing up online play on one build; a gRPC-wide locator (a fingerprint of grpc_error_create) is worth it only when another game needs it, judgement: gRPC's internal errors logged (grpc_error_create observation gate). GRPC is middleware: its grpc_error_create could be found by a fingerprint in any game that links the same gRPC; it is placed by offset in the one build brought up online so far
 
 - **1.2.1 `main`** `ff773e90…` ([patches.py:9](../../dm/games/010015100B514000/patches.py#L9))
-  - gate 29 at `+0xb57b40`: gRPC's grpc_error_create entry: the source file, line and text of each internal error (hle_grpc.c)
+  - gate 30 at `+0xb57b40`: gRPC's grpc_error_create entry: the source file, line and text of each internal error (hle_grpc.c)
 
 ### Super Smash Bros. Ultimate
 

@@ -199,6 +199,16 @@ final class AppUpdaterTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
         }
         XCTAssertTrue(swapped, "Swap helper should atomically replace target app after PID exits")
+        // The swap is visible as soon as the staged bundle is moved in; the helper removes the backup right
+        // after, so poll for that cleanup instead of racing it
+        let cleanupDeadline = Date().addingTimeInterval(5)
+        var cleaned = false
+        while Date() < cleanupDeadline {
+            let now = (try? fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".NxNative-backup-") }) ?? []
+            if now.isEmpty { cleaned = true; break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(cleaned, "Swap helper should clean up backup bundle")
         let leftovers = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".NxNative-backup-") }
         XCTAssertEqual(leftovers, [], "Swap helper should clean up backup bundle")
     }
