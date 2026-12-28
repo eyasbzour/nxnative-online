@@ -187,29 +187,18 @@ final class AppUpdaterTests: XCTestCase {
         )
         dummy.waitUntilExit()
 
+        // The helper runs on its own and deletes the backup only after the new app is in place, so wait for both
         let deadline = Date().addingTimeInterval(5)
         var swapped = false
+        var leftovers: [String] = []
         while Date() < deadline {
-            if let content = try? String(contentsOf: target.appendingPathComponent("marker.txt"), encoding: .utf8),
-               content == "new",
-               !fm.fileExists(atPath: staged.path) {
-                swapped = true
-                break
-            }
+            swapped = (try? String(contentsOf: target.appendingPathComponent("marker.txt"), encoding: .utf8)) == "new"
+                && !fm.fileExists(atPath: staged.path)
+            leftovers = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".NxNative-backup-") }
+            if swapped && leftovers.isEmpty { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
         XCTAssertTrue(swapped, "Swap helper should atomically replace target app after PID exits")
-        // The swap is visible as soon as the staged bundle is moved in; the helper removes the backup right
-        // after, so poll for that cleanup instead of racing it
-        let cleanupDeadline = Date().addingTimeInterval(5)
-        var cleaned = false
-        while Date() < cleanupDeadline {
-            let now = (try? fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".NxNative-backup-") }) ?? []
-            if now.isEmpty { cleaned = true; break }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        XCTAssertTrue(cleaned, "Swap helper should clean up backup bundle")
-        let leftovers = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".NxNative-backup-") }
         XCTAssertEqual(leftovers, [], "Swap helper should clean up backup bundle")
     }
 }

@@ -154,7 +154,7 @@ static int test_rate_refused(void) {
     if (r != 0x699 || objmap_get(out) || out[0] || out[1]) { printf("FAIL 44.1 kHz open: result %#x, output %p, guest fields %u %u (0x699, none, 0 0 expected)\n", r, objmap_get(out), out[0], out[1]); return 1; }
     for (int k = 0; k < AOMAX; k++) if (g_aos[k]) { puts("FAIL 44.1 kHz open: a consumer is registered"); return 1; }
     *(int32_t *)prm = 0;
-    if (h_au_OpenDef0(out, prm) || out[0] != RATE || h_au_Rate(out) != RATE) { puts("FAIL the open with the default rate after the refusal"); return 1; }
+    if (h_au_OpenDef0(out, prm) || out[0] != RATE) { puts("FAIL the open with the default rate after the refusal"); return 1; }
     h_au_Close(out);
     *(int32_t *)prm = RATE;
     if (h_au_OpenDef0(out, prm)) { puts("FAIL a 48 kHz open"); return 1; }
@@ -225,6 +225,7 @@ static int test_inflight_limit(void) {
     for (int i = 0; i < QMAX; i++)
         if (!h_au_Append(out, &b[i])) { printf("FAIL inflight: append %d refused\n", i); h_au_Close(out); return 1; }
     if (h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: 65th pending append accepted"); h_au_Close(out); return 1; }
+    if (!h_au_Contains(out, &b[QMAX - 1]) || h_au_Contains(out, &b[QMAX])) { puts("FAIL pending descriptor membership across wrap"); return 1; }
 
     // Play all 64 frames without reclaiming: pending is 0, released is 64, so a 65th append must still be refused.
     pull(a, (uint8_t *)played, QMAX * sizeof pcm[0]);
@@ -233,6 +234,7 @@ static int test_inflight_limit(void) {
 
     // Reclaim one -> exactly one slot opens; Stop flushes the newly appended buffer into that slot without overflow.
     if (h_au_Released(out) != &b[0]) { puts("FAIL inflight: first reclaim wrong descriptor"); h_au_Close(out); return 1; }
+    if (h_au_Contains(out, &b[0]) || !h_au_Contains(out, &b[1])) { puts("FAIL reclaimed and released descriptor membership"); return 1; }
     if (!h_au_Append(out, &b[QMAX])) { puts("FAIL inflight: append after one reclaim refused"); h_au_Close(out); return 1; }
     if (h_au_Append(out, &b[QMAX + 1])) { puts("FAIL inflight: second append after one reclaim accepted"); h_au_Close(out); return 1; }
     h_au_Stop(out);
@@ -446,10 +448,10 @@ static int test_live_mute(void) {
 int main(void) {
     if (test_dump_per_output()) return 1;
     if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
-    char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
+    uint32_t out[16]; char ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;
-    if (h_au_Ch(out) != 2 || h_au_Rate(out) != 48000 || h_au_State(out) != STATE_STOPPED) { puts("FAIL parameters"); return 1; }
+    if (out[1] != 2 || out[0] != 48000 || h_au_State(out) != STATE_STOPPED) { puts("FAIL parameters"); return 1; }
     for (int i = 0; i < 3; i++) { set_buf(&b[i], pcm[i], sizeof pcm[i], sizeof pcm[i]); if (!h_au_Append(out, &b[i])) return 1; }
     if (h_au_Released(out)) { puts("FAIL buffers released before start"); return 1; }
     uint64_t t0 = now_ns(); h_au_Start(out);
@@ -489,7 +491,7 @@ int main(void) {
     printf("suspend / resume: released %d/6 in order=%d after %d signals, total duration lower bound 520 ms, got %.0f ms %s\n", got2, order_ok, seen2, total, ok2 ? "✓" : "✗");
     if (!ok2) return 1;
 
-    // Scenario 3: the device stops calling back while the output plays (iOS does this when another audio session takes over, without telling the AudioUnit). 20 blocks of 100 ms; at 150 ms the AudioUnit is stopped behind the host's back.
+    // Scenario 3: the device stops calling back while the output plays (iOS does this when another audio session takes over, without telling the AudioUnit). 20 blocks of 100 ms.
     // Expected: the watchdog sees no callback for 200 ms, the silent sink takes over (all 20 blocks still released in order, about 2 s plus the 200-250 ms gap), and the AudioUnit is restarted 1 s later and calls back again
     // Allow 5 s for scheduling and AudioUnit stop/start delays on virtual CI Macs; buffer order, the playback lower bound and resumed callbacks still have to hold.
     // The virtual output of a CI Mac can also pause by itself for more than 200 ms after the restart: the watchdog then rightly stands the silent sink in again and retries 1 s later, which can fall after the
@@ -503,15 +505,21 @@ int main(void) {
     int got3 = 0, order3 = 1, cut = 0, standins = 0, sink = 0, restarted = 0, back = 0; uint64_t cb_restart = 0; double total3 = 0;
     while (!(got3 == 20 && back) && now_ns() - t0 < 20000000000ull) {
         uint64_t ms = (now_ns() - t0) / 1000000;
-        if (!cut && ms >= 150) { AudioOutputUnitStop(a3->au); cut = 1; }
-        // The watchdog changes the backend under g_aos_lock, and a restart comes at least 1 s after the silent sink stood in, so a 1 ms poll sees every stand-in and every restart
+        // Start runs asynchronously and can still be pending at 150 ms. Only BK_AU proves callbacks have begun,
+        // otherwise Stop can precede Start and the watchdog never sees a stall.
         pthread_mutex_lock(&g_aos_lock);
+        AudioUnit stop = !cut && ms >= 150 && a3->backend == BK_AU ? a3->au : NULL;
         if (cut && a3->backend == BK_NULL && a3->stalled) { standins += !sink; sink = 1; restarted = 0; }
         else if (standins && a3->backend == BK_AU && !a3->stalled) {
             uint64_t n = atomic_load(&a3->cb_n); sink = 0;
             if (!restarted) { restarted = 1; cb_restart = n; } else if (n > cb_restart) back = 1;   // callbacks counted after the restart was seen
         }
         pthread_mutex_unlock(&g_aos_lock);
+        if (stop) {
+            OSStatus st = AudioOutputUnitStop(stop);
+            if (st) { printf("FAIL device stall: AudioOutputUnitStop returned %d\n", (int)st); h_au_Close(out3); return 1; }
+            cut = 1;
+        }
         aout_buf *r = got3 < 20 ? h_au_Released(out3) : NULL;
         if (!r) { usleep(1000); continue; }
         order3 &= r == &b3[got3];

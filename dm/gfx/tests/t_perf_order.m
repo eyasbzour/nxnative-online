@@ -614,16 +614,45 @@ static void hoists(id<MTLLibrary> lib) {
     serial_put(cp.serial,cs);
     void *mem=NULL; if(posix_memalign(&mem,getpagesize(),getpagesize())) abort(); memset(mem,0,getpagesize()); mtl_pool_add(mem,getpagesize());
     tex_t t=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_RGBA8,1);
-    for(int hazard=0;hazard<2;hazard++) {
-        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
+    for(int hazard=0;hazard<3;hazard++) {   // 1: a barrier of every bit; 2: the barriers a particle dispatch comes between (Link's Awakening: 0x20 before, 0x1 after)
+        chain c={0}; memset(mem,0,4); rt(&c,&t,-1,NULL); bind(&c,&pg,3); bind(&c,&cp,32);
         p_bind_buf b={.stage=5,.index=0,.addr=(uint64_t)mem,.size=4}; emit(&c,OP_BIND_SSBO,&b,sizeof b);
 
         triangle(&c);
-        if(hazard) { uint32_t bits=~0u; emit(&c,OP_BARRIER,&bits,sizeof bits); }
-        p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d); triangle(&c);
-        uint64_t before=g_csh_moved; execute(&c);
-        CHECK(hazard?"explicit game barrier prevents hoist":"independent dispatch hoisted once",g_csh_moved-before==(cshoist_on() && !hazard));
+        if(hazard) { uint32_t bits=hazard==1?~0u:0x20u; emit(&c,OP_BARRIER,&bits,sizeof bits); }
+        p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d);
+        if(hazard==2) { uint32_t bits=1; emit(&c,OP_BARRIER,&bits,sizeof bits); triangle(&c); bits=0x20; emit(&c,OP_BARRIER,&bits,sizeof bits); emit(&c,OP_DISPATCH,&d,sizeof d); bits=1; emit(&c,OP_BARRIER,&bits,sizeof bits); }
+        triangle(&c);
+        uint64_t before=g_csh_moved, bars=g_dbar_game, passes=g_stat_pass; execute(&c);
+        CHECK(hazard==1?"explicit game barrier prevents hoist":hazard?"dispatches between ordering barriers hoisted":"independent dispatch hoisted once",g_csh_moved-before==(uint64_t)(cshoist_on() ? hazard==1?0:hazard?2:1 : 0));
+        if(hazard==2 && cshoist_on()) { CHECK("moved dispatches keep the game's barrier between them",!dbar_game() || g_dbar_game-bars==1); CHECK("one pass across both dispatches",g_stat_pass-passes==1); }
         CHECK("compute writes expected shared memory",*(uint32_t *)mem==73);
+    }
+    {   // Rasterized transform feedback draws write capture buffers: a compute dispatch reading a later capture across an ordering barrier must not hoist ahead of it.
+        prog_t tfpg={0}, copy_cp={.serial=910001}; NvProg *tfpr=make_program(lib,&tfpg,"red");
+        tfpr->sh[0]->tf_fn=[lib newFunctionWithName:@"v_tf"]; tfpr->sh[0]->tf_stride[0]=4;
+        NvProg *ccs=[NvProg new]; ccs->sh[5]=[NvShader new]; ccs->sh[5]->stage=5;
+        ccs->sh[5]->rf.tg[0]=ccs->sh[5]->rf.tg[1]=ccs->sh[5]->rf.tg[2]=1;
+        ccs->sh[5]->fn=[lib newFunctionWithName:@"compute_copy"];
+        ccs->sh[5]->ae=[ccs->sh[5]->fn newArgumentEncoderWithBufferIndex:0];
+        ccs->sh[5]->rf.nb=2;
+        ccs->sh[5]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.aid=0};
+        ccs->sh[5]->rf.b[1]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=1,.reg=1,.aid=1};
+        serial_put(copy_cp.serial,ccs);
+        uint32_t *tf_cap=(uint32_t *)((uint8_t *)mem+512), *tf_out=(uint32_t *)((uint8_t *)mem+640);
+        memset(tf_cap,0,64); *tf_out=0;
+        chain c={0}; rt(&c,&t,-1,NULL); bind(&c,&tfpg,3); bind(&c,&copy_cp,32);
+        p_bind_buf s0={.stage=5,.index=0,.addr=(uint64_t)(tf_cap+3),.size=4}, s1={.stage=5,.index=1,.addr=(uint64_t)tf_out,.size=4};
+        emit(&c,OP_BIND_SSBO,&s0,sizeof s0); emit(&c,OP_BIND_SSBO,&s1,sizeof s1);
+        p_tf_bind tb={.index=0,.addr=(uint64_t)tf_cap,.size=64}; emit(&c,OP_TF_BIND,&tb,sizeof tb);
+        p_tf_state begin={.what=0}, end={.what=1}; emit(&c,OP_TF_STATE,&begin,sizeof begin);
+        triangle(&c); triangle(&c);
+        uint32_t bits=NVN_BARRIER_ORDER_PRIMITIVES_BIT|NVN_BARRIER_INVALIDATE_SHADER_BIT; emit(&c,OP_BARRIER,&bits,sizeof bits);
+        p_dispatch d={.x=1,.y=1,.z=1}; emit(&c,OP_DISPATCH,&d,sizeof d);
+        emit(&c,OP_TF_STATE,&end,sizeof end);
+        uint64_t before=g_csh_moved; execute(&c);
+        CHECK("rasterized transform feedback prevents compute hoist",g_csh_moved==before);
+        CHECK("compute dispatch reads second transform feedback capture",*tf_out==73);
     }
     // Drive the production scanner with stencil writes and a stencil-only read.
     tex_t ds=texture(NVN_TEXTURE_TARGET_2D,NVN_FORMAT_DEPTH32F_STENCIL8,1);
@@ -636,10 +665,28 @@ static void hoists(id<MTLLibrary> lib) {
     p_draw dw={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.count=3};
     uint64_t before=g_csh_moved; mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
     CHECK("stencil read stays after stencil-writing draw",g_csh_moved==before);
+    // A pass that ends after its scan (a snapshot, a write) opens again before the dispatch it moved: the next scan finds the dispatch already run
+    if(cshoist_on()) {
+        cs->sh[5]->rf.nb=1; S.ds.st=0; S.tex[5][0]=0; g_csh_n=0; before=g_csh_moved;
+        mtl_sub_begin(); g_exec_next=next.p; cs_hoist_try(prog_get(&pg),&dw,NULL); CHECK("dispatch moved by the first scan",g_csh_moved==before+1 && g_csh_n==1);
+        cs_hoist_try(prog_get(&pg),&dw,NULL); mtl_sub_commit(); mtl_drain();
+        CHECK("a second scan does not run it again",g_csh_moved==before+1 && g_csh_n==1 && csh_take(g_csh_op[0]) && !g_csh_n);
+        cs->sh[5]->rf.nb=2;
+    }
     g_exec_next=NULL;
     reset(); csh_rng ranges[CSH_RN]; int nr=0;
+    {   // a storage buffer a draw only reads is listed once and compared with the dispatch's writes; one it may write refuses the move
+        NvProg *sp=[NvProg new]; sp->sh[1]=[NvShader new]; sp->sh[1]->stage=1; sp->sh[1]->rf.nb=1; sp->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0};
+        S.ssbo[1][0]=(typeof(S.ssbo[1][0])){.addr=(uint64_t)mem,.size=64}; csh_rng wr={(uint64_t)mem+32,(uint64_t)mem+36}, off={(uint64_t)mem+64,(uint64_t)mem+68};
+        CHECK("read-only storage buffer of a draw is listed",csh_draw_reads(sp,&dw,NULL,ranges,&nr) && csh_draw_reads(sp,&dw,NULL,ranges,&nr) && nr==1 && csh_hit(&wr,1,ranges,nr) && !csh_hit(&off,1,ranges,nr));
+        sp->sh[1]->rf.b[0].rw=1; CHECK("a storage buffer a draw may write prevents hoist",!csh_draw_reads(sp,&dw,NULL,ranges,&nr));
+        reset(); nr=0;
+    }
     p_draw_idx indirect={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.ibuf=(uint64_t)mem,.ind=(uint64_t)mem+512};
     CHECK("unknown indirect index range prevents hoist",!csh_draw_reads(prog_get(&pg),NULL,&indirect,ranges,&nr));
+    S.tf_on=1; nr=0;
+    CHECK("active transform feedback prevents hoist",!csh_draw_reads(prog_get(&pg),&dw,NULL,ranges,&nr));
+    S.tf_on=0;
     tex_t linear=t; linear.mem=mem; linear.d.flags=NVN_TEXTURE_FLAGS_LINEAR; linear.d.target=NVN_TEXTURE_TARGET_2D; linear.L.size=256;
     mtl_reg_tex(503,&linear,NULL); S.tex[1][0]=503;
     NvProg *drawpr=prog_get(&pg); drawpr->sh[1]->rf.nb=1; drawpr->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TEX,.reg=0};
@@ -785,6 +832,18 @@ static void posts(void) {
     CHECK("later completion applies earlier events in order",event==15 && g_done==f+2);
     post_complete(f+1,0,0); post_complete(f+2,0,0);
     CHECK("callbacks never repeat an event",event==15);
+
+    // post_early (DM_NVN_FAST_WAKE) advances g_done without advancing g_fb_done / WS_ALLOC;
+    // real commit feedback (post_complete) advances g_fb_done and unlocks WS_ALLOC.
+    uint64_t f3=f+3; post_rec *c=&g_postr[f3%POST_RING];
+    *c=(post_rec){.fence=f3,.n=1,.ops=calloc(1,sizeof(post_op))};
+    c->ops[0]=(post_op){.kind=1,.val=&event,.v=21};
+    post_early(f3);
+    CHECK("post_early advances g_done without unlocking WS_ALLOC / g_fb_done",
+          event==21 && g_done==f3 && atomic_load(&g_fb_done)==f+2 && !wait_done(f3,WS_ALLOC));
+    post_complete(f3,0,0);
+    CHECK("real feedback advances g_fb_done and unlocks WS_ALLOC without repeating event",
+          event==21 && atomic_load(&g_fb_done)==f3 && wait_done(f3,WS_ALLOC));
 }
 int main(int argc, char **argv) { @autoreleasepool {
     if(argc==2 && !strcmp(argv[1],"--cpu")) {
@@ -805,7 +864,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         "struct UboArgs { constant uint *u [[id(0)]]; };\n"
         "fragment Six six_ubo(constant UboArgs &a [[buffer(0)]]) { uint v=*a.u; float4 c=float4(v&255u,(v>>8)&255u,(v>>16)&255u,(v>>24)&255u)/255.0; return {c,c,c,c,c,c}; }\n"
         "struct Args { device uint *p [[id(0)]]; };\n"
-        "kernel void compute_one(constant Args &a [[buffer(0)]]) { *a.p=73; }\n" options:nil error:&error];
+        "kernel void compute_one(constant Args &a [[buffer(0)]]) { *a.p=73; }\n"
+        "struct TfCap { uint4 offset, args; device const uint *order; uint first, count, base_instance, pad; ulong reserved; };\n"
+        "vertex void v_tf(uint i [[vertex_id]], constant TfCap &c [[buffer(14)]], device uint *dst [[buffer(8)]]) { uint l=i-c.first; if(l<c.args.x) dst[c.offset.x/4+l]=73; }\n"
+        "struct CopyArgs { device const uint *src [[id(0)]]; device uint *dst [[id(1)]]; };\n"
+        "kernel void compute_copy(constant CopyArgs &a [[buffer(0)]]) { *a.dst=*a.src; }\n" options:nil error:&error];
     if(!lib) { fprintf(stderr,"%s\n",error.localizedDescription.UTF8String); return 2; }
     slices(lib); slices_mrt(lib); level_group(lib); faces(lib); merges(lib); merge_read_order(lib); merges_cpu_visible(lib); hoists(lib); posts();
     printf("performance ordering: %d checks, %d failed\n",checks,failed); return failed!=0;

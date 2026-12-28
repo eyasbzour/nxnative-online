@@ -83,7 +83,7 @@ int main(void){@autoreleasepool{
     filter[6]=1;CHECK(dm_nextendo_friends_list(&count,ids,uid,0,3,filter,true)!=0&&!count);filter[6]=0;
     valid[0]=0;CHECK(dm_nextendo_friends_list(&count,objects,uid,0,1,filter,false)!=0&&!count);valid[0]=0x3944a000;
     uint8_t bad_uid[16]={2};CHECK(dm_nextendo_friends_list(&count,ids,bad_uid,0,3,filter,true)!=0&&!count);
-    nextendo=0;CHECK(dm_nextendo_friends_list(&count,ids,uid,0,3,filter,true)!=0&&!count);nextendo=1;
+    nextendo=0;CHECK(!dm_nextendo_friends_list(&count,ids,uid,0,3,filter,true)&&!count);nextendo=1;
     linked=NO;CHECK(dm_nextendo_friends_list(&count,ids,uid,0,3,filter,true)!=0&&!count);linked=YES;
     generation++;response_status=503;CHECK(dm_nextendo_friends_list(&count,ids,uid,0,3,filter,true)!=0&&!count);response_status=200;
     generation++;response_status=503;available=9;CHECK(dm_nextendo_friends_available(&available,uid)!=0&&!available);response_status=200;

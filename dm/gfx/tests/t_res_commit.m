@@ -26,7 +26,7 @@ static int wait_signal(dispatch_semaphore_t s) { return dispatch_semaphore_wait(
 static dispatch_semaphore_t hold_lock(dispatch_semaphore_t release) {
     dispatch_semaphore_t held = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(done); });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     return done;
 }
@@ -72,7 +72,7 @@ int main(void) { @autoreleasepool {
     NSMutableArray *small = [NSMutableArray array];
     dispatch_semaphore_t held = dispatch_semaphore_create(0), released = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        pthread_mutex_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); pthread_mutex_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
+        os_unfair_lock_lock(&g_res_commit_mu); dispatch_semaphore_signal(held); usleep(100000); os_unfair_lock_unlock(&g_res_commit_mu); dispatch_semaphore_signal(released);
     });
     dispatch_semaphore_wait(held, DISPATCH_TIME_FOREVER);
     uint64_t worst = 0, t_all = bp_now();
@@ -154,6 +154,22 @@ int main(void) { @autoreleasepool {
     up_wait_zero(&g_up_pending, WS_DIAG);
     CHECK("the worker retires staging before freeing the slot", weak_staging == nil && !atomic_load(&g_up_alloc_busy[staging_slot]));
     log_new();
+
+    // Transient residency set (g_tmp_res): tmp_res_add / res_remove commits g_tmp_res independently of g_res
+    CHECK("transient residency set exists", g_tmp_res != nil);
+    __weak id<MTLBuffer> weak_tmp = nil;
+    @autoreleasepool {
+        id<MTLBuffer> tb = buf(256u << 10);
+        weak_tmp = tb;
+        tmp_res_add(tb);
+        res_commit();
+        CHECK("tmp_res_add places allocation in g_tmp_res and not g_res", [g_tmp_res containsAllocation:tb] && ![g_res containsAllocation:tb]);
+        res_remove(tb);
+    }
+    CHECK("removed transient allocation stays alive until commit", weak_tmp != nil);
+    @autoreleasepool { res_commit(); }
+    CHECK("removed transient allocation is released after commit", weak_tmp == nil);
+
     for (id<MTLBuffer> s in small) res_remove(s);
     res_remove(a); res_commit();
     printf("t_res_commit: %d checks, %d failed\n", checks, failed);

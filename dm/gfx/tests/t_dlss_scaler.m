@@ -79,10 +79,19 @@ int main(void) { @autoreleasepool {
     @autoreleasepool {} check(w2 == nil, "and nothing else keeps them alive");
 
     // A network made again in the same memory, with the same sizes: another serial, so another scaler, which starts a new history
+    void (*b_def)(dlss_builder_t *) = (void (*)(dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderSetDefaults");
+    void (*b_set_m)(dlss_builder_t *, int) = (void (*)(dlss_builder_t *, int))nvn_entry("nvnDlssNetworkBuilderSetMethod");
+    int (*b_get_m)(const dlss_builder_t *) = (int (*)(const dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderGetMethod");
+    void (*b_set_f)(dlss_builder_t *, uint32_t) = (void (*)(dlss_builder_t *, uint32_t))nvn_entry("nvnDlssNetworkBuilderSetFlags");
+    uint32_t (*b_get_f)(const dlss_builder_t *) = (uint32_t (*)(const dlss_builder_t *))nvn_entry("nvnDlssNetworkBuilderGetFlags");
     int (*net_init)(dlss_net_t *, const dlss_builder_t *) = (int (*)(dlss_net_t *, const dlss_builder_t *))nvn_entry("nvnDlssNetworkInitialize");
     int (*net_resize)(dlss_net_t *, int, int) = (int (*)(dlss_net_t *, int, int))nvn_entry("nvnDlssNetworkResize");
     void (*net_fin)(dlss_net_t *) = (void (*)(dlss_net_t *))nvn_entry("nvnDlssNetworkFinalize");
-    if (!net_init || !net_resize || !net_fin) { check(0, "nvnDlssNetworkInitialize / Resize / Finalize are entry points"); return 1; }
+    if (!b_def || !b_set_m || !b_get_m || !b_set_f || !b_get_f || !net_init || !net_resize || !net_fin) { check(0, "nvnDlssNetworkBuilder / Network entry points exist"); return 1; }
+    dlss_builder_t qb; b_def(&qb);
+    check(b_get_m(&qb) == 0 && b_get_f(&qb) == 0, "nvnDlssNetworkBuilder defaults method and flags to 0");
+    b_set_m(&qb, 2); b_set_f(&qb, 0x4au);
+    check(b_get_m(&qb) == 2 && b_get_f(&qb) == 0x4au, "nvnDlssNetworkBuilderGetMethod / GetFlags return configured values");
     static uint8_t mem[0x800]; dlss_net_t *n = (dlss_net_t *)mem; const dlss_builder_t b = {.w = 1920, .h = 1080};
     net_init(n, &b); const uint64_t s1 = n->serial; net_init(n, &b); const uint64_t s2 = n->serial;
     check(s1 && s2 && s1 != s2 && n->b.w == 1920, "a network made again in the same memory has a serial of its own");
@@ -136,6 +145,26 @@ int main(void) { @autoreleasepool {
     check(!dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1600, 900), "an input larger than ow x oh falls back cleanly without replacing the scaler");
     dlss_scaler *esub_back = dlss_scaler_for(&sub, big_col, big_dep, big_mot, out, nil, 1024, 576);
     check(esub_back == esub && esub_back->fresh, "returning from a downscale reuses the sub-output scaler with reset history");
+
+    // Device flags getter (NVN2, queried by Unity's Switch 2 DLSS plugin for bit 10) and DLSS raster state resetters
+    void (*db_def)(NVNdeviceBuilder *) = (void (*)(NVNdeviceBuilder *))nvn_entry("nvnDeviceBuilderSetDefaults");
+    void (*db_set_f)(NVNdeviceBuilder *, int) = (void (*)(NVNdeviceBuilder *, int))nvn_entry("nvnDeviceBuilderSetFlags");
+    int (*dev_init)(NVNdevice *, const NVNdeviceBuilder *) = (int (*)(NVNdevice *, const NVNdeviceBuilder *))nvn_entry("nvnDeviceInitialize");
+    int (*dev_get_f)(const NVNdevice *) = (int (*)(const NVNdevice *))nvn_entry("nvnDeviceGetFlags");
+    void (*dev_fin)(NVNdevice *) = (void (*)(NVNdevice *))nvn_entry("nvnDeviceFinalize");
+    void (*cb_dilate)(NVNcommandBuffer *, float) = (void (*)(NVNcommandBuffer *, float))nvn_entry("nvnCommandBufferSetConservativeRasterDilate");
+    void (*cb_subpix)(NVNcommandBuffer *, int, int) = (void (*)(NVNcommandBuffer *, int, int))nvn_entry("nvnCommandBufferSetSubpixelPrecisionBias");
+    check(db_def && db_set_f && dev_init && dev_get_f && dev_fin && cb_dilate && cb_subpix, "nvnDeviceGetFlags and DLSS raster state resetters exist");
+    if (db_def && db_set_f && dev_init && dev_get_f && dev_fin) {
+        NVNdeviceBuilder db; NVNdevice dev;
+        db_def(&db); db_set_f(&db, 0x400); dev_init(&dev, &db);
+        check(dev_get_f(&dev) == 0x400, "nvnDeviceGetFlags returns the flags set on the device builder");
+        dev_fin(&dev);
+    }
+    if (cb_dilate && cb_subpix) {
+        cb_dilate(NULL, 0.0f);
+        cb_subpix(NULL, 0, 0);
+    }
 
     printf("t_dlss_scaler: %d checks, %s\n", checks, fails ? "FAILED" : "ok");
     return fails != 0;

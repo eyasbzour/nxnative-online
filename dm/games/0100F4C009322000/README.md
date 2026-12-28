@@ -17,6 +17,7 @@ Remaining validation: extended Story Mode / Mission Mode / Bingo Battle gameplay
 
 ## Found on this game
 
+- **Opening movie sound at twice the speed, stuttering (`dm/host/hle_movie.c`):** the opening movie's audio is HE-AAC (AAC-LC 24 kHz + SBR to 48 kHz), its configuration passed as `esds`; the host read only `csd-0` and decoded plain AAC-LC at 24 kHz, half the samples the game's 48 kHz movie output expects. → [AAC's configuration comes as `esds`; HE-AAC is decoded with SBR](../../../docs/reference/movies.md#aacs-configuration-comes-as-esds-he-aac-is-decoded-with-sbr)
 - **SARC trailing empty members past unpadded EOF (`dm/gfx/tools/shader_split.py`):** 135 `.szs` archives contain trailing 0-byte `exist.bin` members whose aligned data offset lies past the unpadded payload length (`s == e` within 256 bytes of EOF); allowing empty trailing members recovered 521 shaders with zero `[RED]` errors.
 - **ARM32 translator fixes (`dm/tools/arm32_xlate.c`):**
   - `read_reg` PC-relative scratch register (`REG_X26` instead of `REG_X16`) so `emit_load_guest_pc` at `.text` offsets `>= 16 MiB` (`main` PLT at `+0x10fcff0`) does not clobber the shifter operand in `REG_X16`.
@@ -25,7 +26,7 @@ Remaining validation: extended Story Mode / Mission Mode / Bingo Battle gameplay
   - `VDUP.32/16/8` swapped `B` (bit 22) and `Q` (bit 21) decoding fixed (corrupted `sdk` `__floatscanl`), and dead bogus `a64_bfm` removed from `VMRS Rt, FPSCR`.
   - Plain `LDREX`/`STREX` emitted as acquire/release `LDAXR`/`STLXR` so Apple Silicon's wider OOO load speculation cannot read stale critical-section state past `sead::mc::JobQueue` spinlock acquires that omit a trailing `DMB` (resolved a frame-42 `JobQueue::waitAll` deadlock).
 - **ARM32 host, audio, and movie support:**
-  - Expanded `ARM32_HEAP_SIZE` to `0xCE000000` (`dm/host/arm32.h`) and `ARM32_AUX_SIZE` to `0x05000000` (80 MiB, `0x0B000000..0x10000000`).
+  - Expanded `ARM32_HEAP_SIZE` to `0xCE000000` (`dm/host/arm32.h`) and `ARM32_AUX_SIZE` to `0x05000000` (80 MiB); since then 96 MiB, `0x0A000000..0x10000000`, shared with the system fonts ([why](../../../docs/reference/memory.md#system-fonts-and-movie-input-in-the-same-memory-of-a-32-bit-game)).
   - Added 32-bit `svc 0x34` (`WaitForAddress`), `svc 0x35` (`SignalToAddress`), `svc 0x45` (`CreateEvent`), `custom_nvnMemoryPoolMapVirtual` (32-bit `physicalPool` pointer inside 40-byte `NVNmappingRequest`), and re-entrant `arm32_call` / `arm32_call6` (`dm/host/hle_arm32.c`).
   - Auto-generated ARM32 bridges for empty `g_nops[]` NVN functions including `nvnCommandBufferSetShaderScratchMemory` (`dm/tools/gen_arm32_bridges.py`).
   - Added `audren:u` REV7 `MixInParameterDirtyOnlyUpdate` (`0x20`-byte `{0xcafebabe, dirty_count}` prefix + dirty mixes indexed by `mix_id`) in `dm/host/hle_audren_sv.c`.

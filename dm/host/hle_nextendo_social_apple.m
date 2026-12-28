@@ -146,7 +146,7 @@ static void presence_send(void) { @autoreleasepool {   // on presence_queue()
 #ifdef DM_NEXTENDO_API_TEST
 void dm_nextendo_social_flush(void) { dispatch_sync(presence_queue(),^{}); }
 #endif
-static NSString *game_title(void) { return [@DM_GAME_ID lowercaseString]; }
+static NSString *game_title(void) { return [@(DM_GAME_ID) lowercaseString]; }
 static NSString *game_name(void) {   // the app's name, the game's title ID without one
     id name=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
     return [name isKindOfClass:NSString.class]&&[name length]?name:game_title();

@@ -53,6 +53,12 @@ class GameMakerShaders(unittest.TestCase):
 
 
 class Fixups(unittest.TestCase):
+    def test_rect_precision_only_removed_when_unused_in_es(self):
+        default = 'precision highp sampler2DRect;\n'
+        es = '#version 320 es\n' + default
+        for src in (es + 'uniform sampler2DRect image;\n', '#version 450\n' + default):
+            self.assertEqual(gl_shaders.fixups(src, 'frag'), src)
+
     def test_builtins_declared_as_varyings(self):
         v = gl_shaders.fixups(VERT, 'vert')
         self.assertNotIn('out vec4 gl_Position;', v)
@@ -281,6 +287,29 @@ class Sources(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')
 class Translate(unittest.TestCase):
+    def test_es_unused_rectangle_sampler_precision(self):
+        src = (b'#version 320 es\nprecision highp float;\n#define RECT sampler2DRect\n'
+               b'precision highp RECT; precision mediump sampler2D;\n'
+               b'uniform sampler2D tex;\nout vec4 c;\nvoid main() { c = texture(tex, vec2(0.5)); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', 'a' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('t:tex=0:1:sampler2D', result[1])
+
+    def test_struct_array_locations_and_scalar_bool_mix(self):
+        src = (b'#version 320 es\nprecision highp float;\n'
+               b'struct Light { vec4 color; bool enabled; float unused; }; uniform Light lights[2];\n'
+               b'out vec4 color; void main() { color = mix(mix(lights[0].color, lights[1].color, 0.5),'
+               b' vec4(1.0), lights[1].enabled); }')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '7' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            rows = result[1]
+            self.assertIn('u:lights[0].color=0:vec4:0:0', rows)
+            self.assertIn('u:lights[1].color=32:vec4:0:0', rows)
+            self.assertIn('u:lights[1].enabled=48:bool:0:0', rows)
+            self.assertFalse(any('unused' in row for row in rows))
+
     def test_es300_preprocesses_before_promoting_for_spirv(self):
         src = (b'#version 300 es\n#if __VERSION__ != 300\n#error expected ES 3.00\n#endif\n'
                b'precision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n')
@@ -630,6 +659,33 @@ void main() {
         self.assertIn('float dm_bias_1(float x)', fixed)
         self.assertIn('dm_bias_1(dm_bias)', fixed)
 
+    def test_es100_matrix_and_selection_helpers(self):
+        src = b"""#version 100
+attribute vec2 pos;
+uniform mat4 m;
+highp mat4 transpose(highp mat4 x) { return x * 2.0; }
+vec2 select(vec2 a, vec2 b, bvec2 mask) { return mask.x ? a : b; }
+void main() { gl_Position = transpose(m) * vec4(select(pos, -pos, lessThan(pos, vec2(0.0))), 0.0, 1.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'vert', '0237' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_transpose', msl)
+            self.assertIn('dm_select', msl)
+
+    def test_es100_extension_lod(self):
+        src = b"""#version 100
+#extension GL_EXT_shader_texture_lod : enable
+precision highp float;
+uniform sampler2D tex;
+uniform samplerCube sky;
+void main() { gl_FragColor = texture2DLodEXT(tex, vec2(0.5), 1.0) + textureCubeLodEXT(sky, vec3(1.0), 2.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0238' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'
         cases = [  # (declarations, the expression; it must compile)
@@ -810,6 +866,88 @@ class JobScheduling(unittest.TestCase):
             self.assertEqual(overlap, [])
             self.assertEqual(len(calls), len(set(calls)))
             self.assertEqual(recorded, {f'{key}_vert': 'ok'})
+
+    def test_precise_normalize_and_mac_relaxed_math(self):
+        import io
+        frag = (b'#version 320 es\nprecision highp float;\nin vec3 v;\nout vec4 c;\n'
+                b'void main() { c = vec4(normalize(v), max(0.0, v.x)); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 's'; src.mkdir()
+            (src / 'n.frag').write_bytes(frag)
+            res = gl_shaders.translate(frag, 'frag', '0000000000000001', str(root))
+            self.assertIsInstance(res, tuple, res)
+            msl = Path(res[0]).read_text()
+            self.assertIn('precise::normalize(', msl)
+            self.assertNotIn('fast::normalize(', msl)
+            self.assertIn('precise::max(', msl)
+            seen = []
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                seen.append((sdk, list(extra)))
+                lib = Path(out_dir) / 'gl_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            out = root / 'out'
+            with mock.patch.object(sys, 'argv', ['gl_shaders.py', str(src), str(out)]), \
+                 mock.patch.object(gl_shaders, 'metallib', side_effect=fake_metallib), \
+                 mock.patch.object(sys, 'stdout', io.StringIO()):
+                gl_shaders.main()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], 'macosx')
+            self.assertIn('-fmetal-math-mode=relaxed', seen[0][1])
+
+    def test_crab_archive_glsl_sources(self):
+        vert = b'attribute highp vec4 pos;\nvoid main() { gl_Position = pos; }\n'
+        frag = b'void main() { gl_FragColor = vec4(1.0); }\n'
+        header = b'CRAB' + struct.pack('<I', 1)
+        members = [
+            ('shaders/test.vsh', vert, 0),
+            ('shaders/test.fsh', frag, 0),
+            ('shaders/compressed.vsh', vert, 1),   # compressed: ignored
+            ('shaders/not_shader.txt', b'hello', 0),
+            ('shaders/snippet.glsl', b'vec4 helper() { return vec4(1.0); }\n', 0),   # no main()
+        ]
+        body = bytearray(header)
+        toc_entries = []
+        for name, data, flags in members:
+            off = len(body)
+            body.extend(data)
+            toc_entries.append((off, len(data), flags, name.encode()))
+        toc_off = len(body)
+        toc = bytearray(struct.pack('<I', len(toc_entries)))
+        for off, size, flags, nb in toc_entries:
+            toc.extend(struct.pack('<IIBH', off, size, flags, len(nb)) + nb + struct.pack('<I', 0))
+        body.extend(toc)
+        body.extend(struct.pack('<I4s', toc_off, b'CAOE'))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'shaders.bar').write_bytes(bytes(body))
+            (root / 'other.bar').write_bytes(b'NOTCRAB')
+            found = list(gl_shaders.sources([str(root)]))
+            self.assertEqual(found, [
+                (vert, 'vert', '/shaders.bar:shaders/test.vsh'),
+                (frag, 'frag', '/shaders.bar:shaders/test.fsh'),
+            ])
+            # Also verify translation succeeds for both extracted GLSL ES 1.00 shaders
+            res_v = gl_shaders.translate(vert, 'vert', '0000000000000010', str(root))
+            res_f = gl_shaders.translate(frag, 'frag', '0000000000000011', str(root))
+            self.assertIsInstance(res_v, tuple, res_v)
+            self.assertIsInstance(res_f, tuple, res_f)
+
+    def test_desktop_420pack_brace_initializer(self):
+        # NVIDIA accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+        frag = (b'#version 410\n'
+                b'struct Material { vec3 diffuse; float reflectivity; };\n'
+                b'uniform Material material = {vec3(0.75f, 0.25f, 0.0f), 32};\n'
+                b'out vec4 fragColor;\n'
+                b'void main() { fragColor = vec4(material.diffuse, material.reflectivity); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            res = gl_shaders.translate(frag, 'frag', '0000000000000012', td)
+            self.assertIsInstance(res, tuple, res)
+            _, fields = res
+            self.assertIn('u:material.diffuse=0:vec3:0:0', fields)
+            self.assertIn('u:material.reflectivity=12:float:0:0', fields)
 
 
 def gpu_fixture(out):

@@ -40,6 +40,7 @@ int dm_opmode(void) {
 enum { MSG_EXIT = 4, MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
 #define MQ 32
 static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_mq_ready = PTHREAD_COND_INITIALIZER;
 static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
 static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after the game turns it on with Set*NotificationEnabled
 // Notification event (Hades main+0x3ed18c polls it every frame and pops one message each time it fires): the SDK's version returns the event oe::Initialize would have
@@ -65,6 +66,7 @@ static void mq_push(uint32_t m) {
             if (g_mq[(g_mqh + i) % MQ] == m) { mq_ev_sync(); pthread_mutex_unlock(&g_mq_lock); return; }
     if (g_mqn == MQ) die("oe notification queue overflow (is the game not popping?)");
     g_mq[(g_mqh + g_mqn++) % MQ] = m;
+    pthread_cond_signal(&g_mq_ready);
     mq_ev_sync();
     pthread_mutex_unlock(&g_mq_lock);
 }
@@ -135,6 +137,7 @@ int dm_oe_request_exit(void (*done)(void)) {
 }
 void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
     int old = dm_opmode(); if (old == m) return;
+    dm_touch_mode_change();   // before the mode, so no handheld read finds a tap made in console mode
     g_opmode = m;
     LOG("oe operation mode %d → %d", old, m);
     dm_hid_opmode_changed();   // player 1's npad moved: the style events first, so the game finds the new npads when the notification sends it to look
@@ -276,16 +279,23 @@ static int prog_start_key(const char *kv) {
     return !strncmp(kv, "DM_LAUNCH_PARAM=", 16) || !strncmp(kv, "DM_PREV_PROGRAM=", 16) ||
            !strncmp(kv, "DM_RELAUNCH=", 12) || !strncmp(kv, "DM_OPEN_USERS=", 14);
 }
+int front_fullscreen_handoff(void);   // front_mac.m: -1 = no window (leave DM_FULLSCREEN as is), 0 = window, 1 = fullscreen
+int save_sync_choice_used(void);      // save_sync.c: 1 once this process's save mount evaluated a one-shot cloud:/local: DM_SAVE_SYNC_CHOICE
+__attribute__((weak)) void front_before_exec(void) {}   // front_mac.m: cleanly exit native fullscreen before execve replaces the process image
 // The plan of the program that starts: rows[hit] of the table (hit -1: this host itself, again; the rows point into out->tsv). Its environment is this one less the keys a start sets and
-// every key a row sets, then the row's keys, then the start's own (DM_RELAUNCH=1, or DM_LAUNCH_PARAM, DM_PREV_PROGRAM and optional DM_OPEN_USERS with the parameters in <its folder>/launch_param.bin).
-// 0: no plan (out keeps what it holds, for the caller's prog_plan_free)
+// every key a row sets, then the row's keys, then the start's own (DM_RELAUNCH=1, or DM_LAUNCH_PARAM, DM_PREV_PROGRAM and optional DM_OPEN_USERS with the parameters in <its folder>/launch_param.bin,
+// plus DM_FULLSCREEN=0/1 from the live Mac window when one exists, and DM_SAVE_SYNC_CHOICE=ask once this process consumed a one-shot cloud:/local: choice). 0: no plan (out keeps what it holds, for the caller's prog_plan_free)
 static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const void *param, size_t n, int relaunch, unsigned open_users, const char *call) {
     extern char **environ;
     size_t ne = 0; while (environ[ne]) ne++;
-    char **env = out->env = calloc(ne + 69, sizeof *env); size_t k = 0;
+    int fs = front_fullscreen_handoff();
+    int retire_choice = save_sync_choice_used();
+    char **env = out->env = calloc(ne + 72, sizeof *env); size_t k = 0;
     if (!env) die("%s: out of memory", call);
     for (size_t i = 0; i < ne; i++) {
-        int drop = prog_start_key(environ[i]);
+        int drop = prog_start_key(environ[i]) ||
+                   (fs >= 0 && !strncmp(environ[i], "DM_FULLSCREEN=", 14)) ||
+                   (retire_choice && !strncmp(environ[i], "DM_SAVE_SYNC_CHOICE=", 20));
         for (int r = 0; r < nr && !drop; r++) drop = prog_row_sets(rows[r], environ[i]);
         if (!drop) env[k++] = environ[i];
     }
@@ -320,6 +330,8 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
         free(pp); env[k++] = out->own[0] = pe; env[k++] = out->own[1] = pv;
         if (ou) env[k++] = out->own[2] = ou;
     }
+    if (fs >= 0) env[k++] = fs ? "DM_FULLSCREEN=1" : "DM_FULLSCREEN=0";
+    if (retire_choice) env[k++] = "DM_SAVE_SYNC_CHOICE=ask";
     env[k] = NULL;
     return 1;
 }
@@ -356,18 +368,20 @@ static int oe_plan(int index, const void *param, size_t n, int relaunch, prog_pl
     else LOG("%s: this program ends, %s starts", call, P->exe);
     return 1;
 }
+__attribute__((weak)) void save_store_release_all(void) {}   // save_sync.c; t_oe and t_notify_sched link this file without it
 static void prog_exec(void *p) {
     const prog_plan *P = p;
+    front_before_exec();
     if (P->cwd && chdir(P->cwd)) LOG("[RED] oe: cannot enter %s", P->cwd);
+    save_store_release_all();
     execve(P->exe, P->argv, P->env);
     LOG("[RED] oe: cannot start %s (errno %d)", P->exe, errno);
 }
 #endif
-static const char *prog_name(int index) {   // the profile's name of a program of this app (game.py header_multi), NULL when it has no such program
-#ifdef DM_GAME_MULTI
-    for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++) if (dm_games[i].program == index) return dm_games[i].name;
-#endif
-    (void)index; return NULL;
+static const char *prog_name(int index) {   // the profile's name of a program of this app (game.py profile), NULL when it has no such program
+    if (dm_game_program_count() <= 1) return NULL;
+    const dm_game_t *g = dm_game_by_program(index);
+    return g ? g->name : NULL;
 }
 __attribute__((weak)) void front_program_handoff(int index, const char *name) { (void)index; (void)name; }   // front.h; the iOS front end has it
 enum oe_start_kind { OE_EXECUTE, OE_RELAUNCH, OE_RESTART };
@@ -544,16 +558,25 @@ HLE_FORCE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", "focus han
     LOG("oe::SetFocusHandlingMode %d (%s)", m, focus_notifies() ? "focus notifications" : "no focus notifications");
 }
 
-// Notification: returns bool (w0), the host has no system notifications
-HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue; front end state changes are queued", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
+static unsigned mq_pop(uint32_t *msg, int block) {
     pthread_once(&g_oe_once, oe_script_start);
     pthread_mutex_lock(&g_mq_lock);
+    while (block && !g_mqn) pthread_cond_wait(&g_mq_ready, &g_mq_lock);
     int ok = g_mqn > 0;
     if (ok) { *msg = g_mq[g_mqh]; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
     mq_ev_sync();   // also clear a stale signal when a pop finds the queue empty
     pthread_mutex_unlock(&g_mq_lock);
     if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
     return ok;
+}
+HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue; front end state changes are queued", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
+    return mq_pop(msg, 0);
+}
+// The ARM32 SDK cannot wait on the host pointer returned by h_oe_GetMsgEv.
+uint32_t arm32_pop_notification(void) {
+    uint32_t message;
+    if (!mq_pop(&message, 1)) die("blocking oe notification pop returned without a message");
+    return message;
 }
 HLE_FORCE("_ZN2nn2oe27GetNotificationMessageEventEv", "notification event: the host's auto-clear SystemEvent, signalled while the queue holds notifications", void *, h_oe_GetMsgEv, void) {
     pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that wait on the event and pop only once it fires (Monster Hunter Rise)
@@ -632,6 +655,9 @@ HLE_FORCE("_ZN2nn2oe13GetRegionCodeEv", "console region (set:sys); from DM_LANG,
 // Whether the console limits the game's own language choice: the SDK asks the am session at vtable +0x238, which the host does not open (oe::Initialize). Hyrule Warriors:
 // Age of Imprisonment asks at boot (main+0x1af4504), after picking its language from GetDesiredLanguage. The host's language is DM_LANG alone and limits nothing
 HLE_FORCE("_ZN2nn2oe26IsLanguageSelectionLimitedEv", "language selection limit (through am): none", unsigned, h_oe_LangLimited, void) { return 0; }
+
+// Whether the console supports TensorRT: the SDK asks the am application proxy, null on the host (oe::Initialize). Super Mario Party Jamboree's Switch 2 program calls it at startup
+HLE_FORCE("_ZN2nn2oe19IsTensorRtSupportedEv", "TensorRT support: none on the host", unsigned, h_oe_TensorRt, void) { return 0; }
 
 // nn::util::Uuid 16 bytes: a fixed local value (only used to tell devices apart locally, networking is cut)
 HLE_FORCE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", "pseudo device ID; a fixed host value", void, h_oe_GetDevId, uint8_t *uuid) {

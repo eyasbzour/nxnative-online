@@ -145,6 +145,150 @@ class ComputeLoops(unittest.TestCase):
         self.assertIn('for (uint j=0u;(j<2u) && dm_lg_go', out)
         self.assertIn('// for (;;) is a comment', out)
 
+    def test_proven_short_do_while_true_loop_skips_guard(self):
+        short_loop = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint _9 = a.buf[0];
+    uint _10 = min(_9, 64u);
+    int _11 = 0;
+    if (_10 > 0u)
+    {
+        do
+        {
+            a.buf[1] += uint(_11);
+            int _12 = _11 + 1;
+            _11 = _12;
+            bool _13 = uint(_12) >= _10;
+            if (_13)
+            {
+                break;
+            }
+        } while (true);
+    }
+}
+'''
+        self.assertEqual(rewrite.compute_loops(short_loop), (short_loop, []))
+        # Also handles uint(_10) on RHS of >= (int bound clamped with min)
+        int_bound = short_loop.replace('uint _10 = min(_9, 64u);', 'int _10 = int(min(_9, 64u));').replace('_10 > 0u', '_10 > 0').replace('>= _10;', '>= uint(_10);')
+        self.assertEqual(rewrite.compute_loops(int_bound), (int_bound, []))
+        # Bound >= LOOP_ABORT_EVERY (1024) stays guarded
+        long_loop = short_loop.replace('64u', str(rewrite.LOOP_ABORT_EVERY) + 'u')
+        _, sites = rewrite.compute_loops(long_loop)
+        self.assertEqual(len(sites), 1)
+        # Continue inside loop stays guarded
+        with_cont = short_loop.replace('a.buf[1] += uint(_11);', 'if (_11 == 3) { continue; }\n            a.buf[1] += uint(_11);')
+        _, sites = rewrite.compute_loops(with_cont)
+        self.assertEqual(len(sites), 1)
+        # Nested loop stays guarded
+        nested = short_loop.replace('a.buf[1] += uint(_11);', 'for (uint k = 0u; k < 2u; k++) { a.buf[1] += k; }')
+        _, sites = rewrite.compute_loops(nested)
+        self.assertEqual(len(sites), 2)
+
+    def test_proven_short_for_and_counted_do_while_skip_guard(self):
+        # Counted `for` loop with proven < 1024 bound skips guard completely
+        short_for = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint _9 = a.buf[0];
+    uint _10 = min(_9, 64u);
+    for (uint i = 0u; i < _10; i++)
+    {
+        a.buf[1] += i;
+    }
+}
+'''
+        self.assertEqual(rewrite.compute_loops(short_for), (short_for, []))
+        # Counted `do { ... } while (next < bound);` skips guard completely
+        short_do = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint _9 = a.buf[0];
+    uint _10 = min(_9, 32u);
+    int _11 = 0;
+    do
+    {
+        a.buf[1] += uint(_11);
+        int _12 = _11 + 1;
+        _11 = _12;
+    } while (uint(_12) < _10);
+}
+'''
+        self.assertEqual(rewrite.compute_loops(short_do), (short_do, []))
+        # Comparing iv before `iv = inc_v` reads the pre-increment value (+1 iteration) and must stay guarded
+        pre_asg_cmp = HEADER + ARGS + f'''
+kernel void main0(constant Args& a [[buffer(0)]])
+{{
+    int _11 = 0;
+    do
+    {{
+        a.buf[1] += uint(_11);
+        int _12 = _11 + 1;
+        bool _13 = uint(_11) < {rewrite.LOOP_ABORT_EVERY - 1}u;
+        _11 = _12;
+        if (!_13)
+        {{
+            break;
+        }}
+    }} while (true);
+}}
+'''
+        _, sites = rewrite.compute_loops(pre_asg_cmp)
+        self.assertEqual(len(sites), 1)
+        # Mixed short + unbounded top-level loops in main0: short loop skips guard, unbounded loop stays guarded
+        mixed = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    for (uint i = 0u; i < 16u; i++)
+    {
+        a.buf[1] += i;
+    }
+    uint k = 0u;
+    while (a.buf[k] != 0u)
+    {
+        k++;
+    }
+}
+'''
+        out, sites = rewrite.compute_loops(mixed)
+        self.assertEqual(len(sites), 1)
+        self.assertIn('for (uint i = 0u; i < 16u; i++)', out)
+        self.assertIn('while ((a.buf[k] != 0u) && dm_lg_go', out)
+        # Modifying induction variable inside `for` body stays guarded
+        mutated_for = short_for.replace('a.buf[1] += i;', 'i = 0u;\n        a.buf[1] += i;')
+        _, sites = rewrite.compute_loops(mutated_for)
+        self.assertEqual(len(sites), 1)
+
+    def test_overflow_and_narrowing_bounds_keep_loop_guard(self):
+        tmpl = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]], uint tid [[thread_position_in_grid]])
+{
+%(setup)s
+    int _13 = 0;
+    do
+    {
+        a.buf[1] += uint(_13);
+        int _14 = _13 + 1;
+        _13 = _14;
+        bool _15 = uint(_14) >= uint(_12);
+        if (_15)
+        {
+            break;
+        }
+    } while (true);
+}
+'''
+        cases = (
+            ('mul_overflow_min', '    int _10 = int(tid) & 65535;\n    int _11 = _10 * 65536;\n    int _12 = min(_11, 64);'),
+            ('short_narrow_min', '    int _10 = int(tid) & 65535;\n    int _11 = int(short(_10));\n    int _12 = min(_11, 64);'),
+            ('uint_to_int_min', '    uint _10 = a.buf[0];\n    int _11 = int(_10);\n    int _12 = min(_11, 64);'),
+            ('max_add_overflow_min', '    int _10 = max(int(tid), 0);\n    int _11 = _10 + 1;\n    int _12 = min(_11, 64);'),
+        )
+        for name, setup in cases:
+            with self.subTest(name):
+                _, sites = rewrite.compute_loops(tmpl % {'setup': setup})
+                self.assertEqual(len(sites), 1)
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1')
     def test_gpu_host_attribution_and_legitimate_budgets(self):
         with tempfile.TemporaryDirectory() as tmp:

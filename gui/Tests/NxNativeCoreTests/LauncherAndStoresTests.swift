@@ -35,21 +35,23 @@ final class LauncherAndStoresTests: XCTestCase {
               "env": "DM_RUMBLE",
               "kind": "toggle",
               "section": "Controls",
-              "label": "Rumble",
+              "label": "Game rumble",
               "note": "",
-              "default": "on",
-              "on": "on",
-              "off": "off"
+              "default": "1",
+              "on": "1",
+              "off": "0"
             },
             {
-              "env": "DM_RUMBLE_STRENGTH",
-              "kind": "choice",
+              "env": "DM_RUMBLE_GAIN",
+              "kind": "range",
               "section": "Controls",
               "label": "Rumble strength",
               "note": "",
-              "default": "100",
-              "options": [["50", "50%"], ["100", "100%"]],
-              "needs": "DM_RUMBLE=on"
+              "default": "1.0",
+              "min": 0,
+              "max": 16,
+              "step": 0.5,
+              "needs": "DM_RUMBLE=1"
             }
           ]
         }
@@ -68,10 +70,10 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(scale.formattedRangeLabel(for: 0.75, handheld: false), "1200 × 675 (75%)")
         XCTAssertEqual(scale.formattedRangeLabel(for: 0.5, handheld: true), "640 × 360 (50%)")
 
-        let rumbleStrength = file.settings[3]
-        XCTAssertTrue(rumbleStrength.isVisible(given: ["DM_RUMBLE": "on"]))
-        XCTAssertFalse(rumbleStrength.isVisible(given: ["DM_RUMBLE": "off"]))
-        XCTAssertTrue(rumbleStrength.isVisible(given: [:]))
+        let rumbleGain = file.settings[3]
+        XCTAssertTrue(rumbleGain.isVisible(given: ["DM_RUMBLE": "1"]))
+        XCTAssertFalse(rumbleGain.isVisible(given: ["DM_RUMBLE": "0"]))
+        XCTAssertTrue(rumbleGain.isVisible(given: [:]))
     }
 
     func testPreferencesStoreRoundTripAndDefaultRemoval() {
@@ -110,6 +112,42 @@ final class LauncherAndStoresTests: XCTestCase {
         store.selectedUserSlot = 1
         XCTAssertNil(store.readString(forKey: "account.user"))
         XCTAssertEqual(store.selectedUserSlot, 1)
+    }
+
+    /// The game's own settings window writes the same keys while the game page is open: "Save Preferences" may write only
+    /// what was changed on the page.
+    func testSavePreferencesKeepsWhatTheGamesSettingsWindowSaved() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("nxnative-prefs-page-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let store = PreferencesStore(domain: tmp.appendingPathComponent("game").path)   // a domain named by a path is a file there
+        store.keyMap = "KEY_A=A"
+
+        // The page opens; then a cloud folder is chosen in the game's window
+        var cloud = SavedField(store.cloudSavesFolder), pad = SavedField(store.padMap), keys = SavedField(store.keyMap)
+        store.cloudSavesFolder = "/Volumes/Cloud/Saves"
+
+        // "Save Preferences" with a new controller map, and with the keyboard map cleared on purpose
+        pad.text = "A=B,B=A"
+        keys.text = ""
+        cloud.save(to: store, \.cloudSavesFolder)
+        pad.save(to: store, \.padMap)
+        keys.save(to: store, \.keyMap)
+        XCTAssertEqual(store.cloudSavesFolder, "/Volumes/Cloud/Saves")
+        XCTAssertEqual(store.padMap, "A=B,B=A")
+        XCTAssertNil(store.readString(forKey: "launcher.DM_KEYMAP"))
+        XCTAssertEqual(cloud.text, "/Volumes/Cloud/Saves")
+
+        // The page takes newer saved values, but never over text that is not saved yet
+        pad.text = "X=Y"
+        store.padMap = "L=R"
+        store.cloudSavesFolder = "icloud"
+        pad.reload(store.padMap)
+        cloud.reload(store.cloudSavesFolder)
+        XCTAssertEqual(pad.text, "X=Y")
+        XCTAssertEqual(cloud.text, "icloud")
+        pad.save(to: store, \.padMap)
+        XCTAssertEqual(store.padMap, "X=Y")
     }
 
     func testEnvFileParserMatchesLauncherCRules() {
@@ -284,6 +322,121 @@ final class LauncherAndStoresTests: XCTestCase {
         )
         XCTAssertTrue(found.isEmpty)
         XCTAssertEqual(visited, [rootA.standardizedFileURL.path])
+    }
+
+    func testGameBundleScanRootCoverageMatchesDiscovery() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("nxnative-coverage-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        func makeApp(at appURL: URL, name: String, titleID: String) throws {
+            let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleName": name,
+                "CFBundleIdentifier": "org.nxnative.\(titleID.lowercased())",
+                "CFBundleShortVersionString": "1.0.0",
+                "CFBundleExecutable": "nxnative",
+                "DMTitleID": titleID
+            ]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        let scanRoot = tmp.appendingPathComponent("Apps", isDirectory: true)
+        let outsideRoot = tmp.appendingPathComponent("Outside", isDirectory: true)
+        let symlinkRoot = tmp.appendingPathComponent("AppsLink", isDirectory: true)
+        try fm.createDirectory(at: scanRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideRoot, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkRoot, withDestinationURL: scanRoot)
+
+        let direct = scanRoot.appendingPathComponent("Direct.app", isDirectory: true)
+        let maxDepthApp = scanRoot.appendingPathComponent("a/b/c/MaxDepth.app", isDirectory: true)
+        let tooDeepApp = scanRoot.appendingPathComponent("a/b/c/d/TooDeep.app", isDirectory: true)
+        let hiddenDirApp = scanRoot.appendingPathComponent(".hidden/HiddenDir.app", isDirectory: true)
+        let hiddenApp = scanRoot.appendingPathComponent(".Hidden.app", isDirectory: true)
+        let nestedInsideApp = direct.appendingPathComponent("Contents/Inner.app", isDirectory: true)
+        let outsideApp = outsideRoot.appendingPathComponent("Outside.app", isDirectory: true)
+
+        try makeApp(at: direct, name: "Direct", titleID: "0100000000000001")
+        try makeApp(at: maxDepthApp, name: "MaxDepth", titleID: "0100000000000002")
+        try makeApp(at: tooDeepApp, name: "TooDeep", titleID: "0100000000000003")
+        try makeApp(at: hiddenDirApp, name: "HiddenDir", titleID: "0100000000000004")
+        try makeApp(at: hiddenApp, name: "Hidden", titleID: "0100000000000005")
+        try makeApp(at: nestedInsideApp, name: "Inner", titleID: "0100000000000006")
+        try makeApp(at: outsideApp, name: "Outside", titleID: "0100000000000007")
+
+        let discoveredIDs = Set(GameBundle.discover(in: [scanRoot], maxDepth: 3).map(\.id))
+        let allApps = [direct, maxDepthApp, tooDeepApp, hiddenDirApp, hiddenApp, nestedInsideApp, outsideApp]
+        for app in allApps {
+            let expectedDiscovered = discoveredIDs.contains(app.standardizedFileURL.path)
+            XCTAssertEqual(
+                GameBundle.isApp(app, coveredBy: [scanRoot], maxDepth: 3),
+                expectedDiscovered,
+                "Coverage mismatch for \(app.path)"
+            )
+        }
+
+        XCTAssertTrue(GameBundle.isApp(direct, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertTrue(GameBundle.isApp(maxDepthApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(tooDeepApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(hiddenDirApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(hiddenApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(nestedInsideApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertFalse(GameBundle.isApp(outsideApp, coveredBy: [scanRoot], maxDepth: 3))
+        XCTAssertTrue(GameBundle.isApp(direct, coveredBy: [symlinkRoot], maxDepth: 3))
+    }
+
+    func testGameBundleTrashBundleMovesValidAppAndRefusesNonNxNativePaths() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("nxnative-trash-test-\(UUID().uuidString)", isDirectory: true)
+        var trashedURL: URL?
+        defer {
+            if let trashedURL { try? fm.removeItem(at: trashedURL) }
+            try? fm.removeItem(at: tmp)
+        }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // Plain directory is refused
+        let plainDir = tmp.appendingPathComponent("NotAnApp", isDirectory: true)
+        try fm.createDirectory(at: plainDir, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try GameBundle.trashBundle(at: plainDir))
+        XCTAssertTrue(fm.fileExists(atPath: plainDir.path))
+
+        // Non-nxnative .app (no DMTitleID) is refused
+        let otherApp = tmp.appendingPathComponent("Other.app", isDirectory: true)
+        let otherContents = otherApp.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: otherContents, withIntermediateDirectories: true)
+        let otherPlist: [String: Any] = ["CFBundleName": "Other", "CFBundleIdentifier": "com.example.other"]
+        try PropertyListSerialization.data(fromPropertyList: otherPlist, format: .xml, options: 0)
+            .write(to: otherContents.appendingPathComponent("Info.plist"))
+        XCTAssertThrowsError(try GameBundle.trashBundle(at: otherApp))
+        XCTAssertTrue(fm.fileExists(atPath: otherApp.path))
+
+        // Already-absent path returns nil without error
+        let missingApp = tmp.appendingPathComponent("Missing.app", isDirectory: true)
+        XCTAssertNil(try GameBundle.trashBundle(at: missingApp))
+
+        // Valid nxnative .app is moved to Trash
+        let validApp = tmp.appendingPathComponent("ValidGame.app", isDirectory: true)
+        let validContents = validApp.appendingPathComponent("Contents", isDirectory: true)
+        try fm.createDirectory(at: validContents, withIntermediateDirectories: true)
+        let validPlist: [String: Any] = [
+            "CFBundleName": "Valid Game",
+            "CFBundleIdentifier": "org.nxnative.0400486024dec000",
+            "CFBundleShortVersionString": "1.1.1",
+            "CFBundleExecutable": "nxnative",
+            "DMTitleID": "0400486024DEC000"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: validPlist, format: .xml, options: 0)
+            .write(to: validContents.appendingPathComponent("Info.plist"))
+
+        trashedURL = try GameBundle.trashBundle(at: validApp)
+        XCTAssertFalse(fm.fileExists(atPath: validApp.path))
+        let moved = try XCTUnwrap(trashedURL)
+        XCTAssertTrue(fm.fileExists(atPath: moved.path))
     }
 
     func testRepairActionSummariesAndRunner() {
@@ -556,6 +709,40 @@ final class LauncherAndStoresTests: XCTestCase {
             ),
             URL(fileURLWithPath: "/abs/cheats", isDirectory: true).standardizedFileURL
         )
+    }
+
+    /// The game page stays open while the game runs. The host rewrites `<build ID>.enabled` on every toggle in the game
+    /// (docs/frontends.md, "Cheats"), so a click on the page may change only its own cheat.
+    func testCheatClickKeepsWhatTheGameChangedSinceThePageLoaded() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("nxnative-cheats-page-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let tid = "010015100B514000", bid = "B424BE150A8E7D78"
+        let cheatFile = tmp.appendingPathComponent("\(bid).txt")
+        let enabledFile = tmp.appendingPathComponent("\(bid).enabled")
+        let code = "04000000 00123460 00000001\n"
+        try ["Max HP", "Infinite Ammo", "Moon Jump", "Moon Jump"].map { "[\($0)]\n\(code)" }.joined(separator: "\n")
+            .write(to: cheatFile, atomically: true, encoding: .utf8)
+
+        // The page opens with nothing on; then two cheats are turned on in the game
+        let page = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        try CheatsStore.writeEnabledKeys(["Max HP", "Infinite Ammo"], to: enabledFile)
+        try CheatsStore.setCheat("Moon Jump #2", enabled: true, buildID: bid, in: page)
+        XCTAssertEqual(CheatsStore.readEnabledFile(at: enabledFile), ["Max HP", "Infinite Ammo", "Moon Jump #2"])
+
+        // The page shows those three; then the game turns all but one off
+        let later = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: tid)
+        try CheatsStore.writeEnabledKeys(["Infinite Ammo"], to: enabledFile)
+        try CheatsStore.setCheat("Moon Jump #2", enabled: false, buildID: bid, in: later)
+        XCTAssertEqual(CheatsStore.readEnabledFile(at: enabledFile), ["Infinite Ammo"])
+
+        // The cheat file was replaced, then removed: a click on a cheat it no longer has writes nothing
+        try "[Infinite Ammo]\n\(code)".write(to: cheatFile, atomically: true, encoding: .utf8)
+        try CheatsStore.setCheat("Max HP", enabled: true, buildID: bid, in: later)
+        try fm.removeItem(at: cheatFile)
+        try CheatsStore.setCheat("Infinite Ammo", enabled: false, buildID: bid, in: later)
+        XCTAssertEqual(CheatsStore.readEnabledFile(at: enabledFile), ["Infinite Ammo"])
     }
 
     func testCheatImportPreservesActiveAndBackupOnFailureAndSelfImport() throws {

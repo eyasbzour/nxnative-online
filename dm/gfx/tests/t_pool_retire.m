@@ -17,7 +17,7 @@ static uint8_t *pages(void) { uint8_t *m = mmap(NULL, LEN, PROT_READ | PROT_WRIT
 static __weak id<MTLBuffer> g_w;
 static void hold(const void *mem) { @autoreleasepool {   // the pool's buffer, weakly
     g_w = nil;
-    pthread_mutex_lock(&g_mu); for (int i = 0; i < g_npool; i++) if (g_pools[i].key == mem) g_w = g_pools[i].buf; pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_lock(&g_mu); for (int i = 0; i < g_npool; i++) if (g_pools[i].key == mem) g_w = g_pools[i].buf; os_unfair_lock_unlock(&g_mu);
 } }
 static int alive(void) { @autoreleasepool { return g_w != nil; } }
 static int gone_within(uint64_t ms) { for (uint64_t t = 0; t < ms; t++) { if (!alive()) return 1; usleep(1000); } return !alive(); }
@@ -28,9 +28,12 @@ int main(void) { @autoreleasepool {
     mtl_init();
     uint8_t *m = pages();
 
-    // Between submissions: the buffer goes without another submission
+    // Between submissions: ordinary pools start unmaterialized until looked up; once materialized, the buffer goes without another submission
     settle();
     mtl_pool_add(m, LEN); hold(m);
+    CHECK(!alive(), "an ordinary pool starts with no eager Metal buffer before first lookup");
+    { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "first lookup materializes the pool's buffer"); }
+    hold(m);
     CHECK(alive(), "the pool has its buffer");
     uint64_t f0 = g_fence;
     mtl_pool_del(m);
@@ -39,9 +42,10 @@ int main(void) { @autoreleasepool {
 
     // A submission open when the pool goes: the buffer stays until that submission completes
     settle();
-    mtl_pool_add(m, LEN); hold(m);
+    mtl_pool_add(m, LEN);
     mtl_sub_begin();
     { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
+    hold(m);
     mtl_pool_del(m);
     usleep(50000);
     CHECK(alive(), "with a submission open the buffer stays");
@@ -51,9 +55,10 @@ int main(void) { @autoreleasepool {
 
     // A commit that lands between the open flag's read and g_fence's: the buffer waits for exactly that submission's fence, and goes with no submission after it
     settle();
-    mtl_pool_add(m, LEN); hold(m);
+    mtl_pool_add(m, LEN);
     mtl_sub_begin();
     { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
+    hold(m);
     uint64_t fo = g_fence + 1;   // the open submission's fence
     CHECK(atomic_load(&g_sub_open) == fo, "the open flag holds the open submission's fence");
     g_pool_gone_between = commit_lands;
@@ -71,9 +76,10 @@ int main(void) { @autoreleasepool {
 
     // A submission in flight, none open: the buffer waits for its feedback
     settle();
-    mtl_pool_add(m, LEN); hold(m);
+    mtl_pool_add(m, LEN);
     mtl_sub_begin();
     { void *mb = NULL; uint64_t mo = 0, gpu = 0; mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu); }
+    hold(m);
     f = mtl_sub_commit();
     mtl_pool_del(m);
     pthread_mutex_lock(&g_deferred_mu); uint64_t waits = 0; for (NvDeferredRelease *d in g_deferred) if (d->object == g_w) waits = d->fence; pthread_mutex_unlock(&g_deferred_mu);

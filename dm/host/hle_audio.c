@@ -740,7 +740,8 @@ HLE_FORCE("_ZN2nn5audio13ListAudioOutsEPNS0_12AudioOutInfoEi", "audio output dev
     memset(info, 0, 256); strcpy(info, "DeviceOut"); return 1;
 }
 // The front of the guest AudioOut as the SDK's OpenAudioOut fills it from the service's answer: sample rate, channel count, sample format, state (+0 / +4 / +8 / +0xc, the same in SDK 8, 12, 18 and 20;
-// its GetAudioOutSampleRate / ChannelCount / SampleFormat are single loads from there); CloseAudioOut sets the state to stopped and leaves the rest. Code outside the SDK reads these fields too:
+// leave GetAudioOutSampleRate / ChannelCount / SampleFormat to the SDK, single loads even before OpenAudioOut finishes and the host has an output to look up).
+// CloseAudioOut sets the state to stopped and leaves the rest. Code outside the SDK reads these fields too:
 // middleware that checks the first word before it stops and closes its output skipped the close while the host left it zero, freed the PCM buffers and the host's consumer read freed memory (Luigi's Mansion 3, PR #109)
 static void au_info(void *g, int ch, int state) { uint32_t *f = g; f[0] = RATE; f[1] = (uint32_t)ch; f[2] = FMT_PCM16; f[3] = (uint32_t)state; }
 static void route_sync(int route, int moved);
@@ -873,20 +874,24 @@ static void au_stop_at(void *g, void *lr) {   // lr NULL: the stop inside Close,
     pthread_mutex_unlock(&g_aos_lock);
 }
 HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "stop playback", void, h_au_Stop, void *g) { au_stop_at(g, dm_bigstack_caller(__builtin_return_address(0))); }
+// Return the queued buffers (and drop any staged PCM) of an output that may go on playing: its consumer must be out of the queue meanwhile. The AudioUnit keeps running and
+// a callback that comes now plays silence, as it would on the empty queue. Stopping the unit instead would let the silent sink take what the game writes next until the unit
+// called back again. Caller holds g_aos_lock.
+static bool au_flush_locked(aout *a) {
+    if (!queued_pcm_blocks(a)) return false;
+    int backend = a->backend;
+    if (backend == BK_AU) au_quiesce_device(a);
+    if (backend == BK_NULL) null_stop(a);
+    bool flushed = au_release_pending(a);
+    if (backend == BK_AU) atomic_store_explicit(&a->hold_device, 0, memory_order_release);
+    if (backend == BK_NULL) null_start(a);
+    return flushed;
+}
 // audout flushes a started output. Quiesce its consumer before returning descriptors and dropping staged PCM, then resume with the same guest playback state.
 HLE_FORCE("_ZN2nn5audio20FlushAudioOutBuffersEPNS0_8AudioOutE", "flush queued audio while playing", bool, h_au_Flush, void *g) {
     aout *a = ao(g);
     pthread_mutex_lock(&g_aos_lock);
-    bool flushed = false;
-    if (atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && queued_pcm_blocks(a)) {
-        au_halt(a);
-        if (a->backend == BK_NULL) null_stop(a);
-        flushed = au_release_pending(a);
-        if (!g_paused) {
-            null_start(a);
-            au_request_start(a);
-        }
-    }
+    bool flushed = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && au_flush_locked(a);
     pthread_mutex_unlock(&g_aos_lock);
     return flushed;
 }
@@ -924,10 +929,7 @@ HLE_FORCE("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", "played
     aout *a = ao(g);
     return atomic_load_explicit(&a->played_bytes, memory_order_relaxed) / (sizeof(int16_t) * a->ch);
 }
-HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) { (void)ao(g); return RATE; }
-HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) { return ao(g)->ch; }
 HLE_FORCE("_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE", "device name; the host has only the default device", const char *, h_au_Name, const void *g) { (void)g; return "DeviceOut"; }
-HLE_FORCE("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE", "sample format; PCM16 only", int, h_au_Fmt, const void *g) { (void)ao(g); return FMT_PCM16; }
 // STEINS;GATE RE:BOOT (SDK 20) sets its movie sound's output volume right after opening it; the SDK's versions call the audout session the host never made (a null read at sdk+0x1f2314)
 HLE_FORCE("_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf", "output volume; a gain on the samples the host plays", void, h_au_SetVol, void *g, float v) {
     if (!(v >= 0.f)) v = 0.f; uint32_t b; memcpy(&b, &v, 4); atomic_store_explicit(&ao(g)->vol, b, memory_order_relaxed);
@@ -981,6 +983,17 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
     pthread_mutex_unlock(&a->m);
     return ok;      // bool: false when QMAX descriptors are already in flight (pending + unreleased)
 }
+// The SDK queries its audout session. For a host output the append ring still holds every
+// descriptor until the game reclaims it, including released descriptors awaiting that call.
+HLE_FORCE("_ZN2nn5audio22ContainsAudioOutBufferEPKNS0_8AudioOutEPKNS0_14AudioOutBufferE", "whether the output still owns this descriptor", bool, h_au_Contains, const void *g, const aout_buf *b) {
+    aout *a = ao(g);
+    pthread_mutex_lock(&a->m);
+    uint32_t i = atomic_load_explicit(&a->rel_head, memory_order_relaxed);
+    uint32_t end = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
+    while (i != end && a->q[i & (QMAX - 1)] != b) i++;
+    pthread_mutex_unlock(&a->m);
+    return i != end;
+}
 static aout_buf *au_pop_released(aout *a, int *more) {
     aout_buf *b = NULL;
     int rem = 0;
@@ -1007,8 +1020,8 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
 }
 
 // ---------- Legacy nn::audio::AudioIn (the audin service) ----------
-// Opt-in Mac microphone capture (DM_MIC=1, launcher-granted macOS consent) backed by the shared capture core in audio_input.c.
-// Off, denied, or on iOS: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
+// Opt-in host microphone capture (DM_MIC=1, launcher-granted OS consent) backed by the shared capture core in audio_input.c.
+// Off or denied: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
 // The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) run in the sdk on the same 40-byte layout as AudioOutBuffer (aout_buf, hle.h).
 enum { AIN_QMAX = 32, AIN_STREAM_FRAMES = 8192 };
 typedef struct {
@@ -1156,7 +1169,7 @@ static Result ai_open_at(void *g, void *ev, const char *name, const uint8_t *par
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio26InitializeAudioInParameterEPNS0_16AudioInParameterE", "audio input parameter defaults", void, h_ai_InitParam, uint8_t *p) { memset(p, 0, 8); }
-HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and macOS granted access, else 0", int, h_ai_List, void *info, int n) {
+HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and OS microphone permission is granted, else 0", int, h_ai_List, void *info, int n) {
     if (!info || n <= 0 || !dm_audio_input_available()) return 0;
     dm_audio_input_device_name(info);
     LOG("audio input: ListAudioIns returns 1 virtual device");
@@ -1371,15 +1384,34 @@ HLE_FORCE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15Aud
     (void)buf; (void)size; (void)dev;
     return os_open(g, NULL, fmt, frames, dm_bigstack_caller(__builtin_return_address(0)));
 }
+// A started stream with free room fires its event immediately rather than waiting for a played block to release
+// (eFootball Kick-Off! starts three empty 6-channel streams and waits on their events before its first write).
+static void os_signal_if_room(ostream *o) {
+    aout *a = ao(o->key);
+    if (!a->event) return;
+    pthread_mutex_lock(&o->m);
+    os_reclaim(o);
+    int room = o->nblk < QMAX - 1 && o->queued < o->cap;
+    pthread_mutex_unlock(&o->m);
+    if (room) hle_signal_bound_system_event(a->event);
+}
+static Result os_start_one(void *g, void *lr) {
+    ostream *o = os_of(g);
+    int was = o->state;
+    o->state = OS_STARTED;
+    Result r = au_start_at(o->key, lr);
+    if (!r && was != OS_STARTED) os_signal_if_room(o);
+    return r;
+}
 HLE_FORCE("_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE", "start the stream's output", Result, h_os_Start, void *g) {
-    ostream *o = os_of(g); o->state = OS_STARTED; return au_start_at(o->key, dm_bigstack_caller(__builtin_return_address(0)));
+    return os_start_one(g, dm_bigstack_caller(__builtin_return_address(0)));
 }
 // Star Fox (Wwise 2024.1, main+0xbce9294) starts its main and passthrough streams together
 HLE_FORCE("_ZN2nn5audio18StartOutputStreamsEPKPNS0_16OutputStreamTypeEi", "start several streams' outputs", Result, h_os_StartN, void *const *gs, int n) {
     void *lr = dm_bigstack_caller(__builtin_return_address(0));
     for (int i = 0; i < n; i++) {
-        ostream *o = os_of(gs[i]); o->state = OS_STARTED;
-        Result r = au_start_at(o->key, lr); if (r) return r;
+        Result r = os_start_one(gs[i], lr);
+        if (r) return r;
     }
     return RES_OK;
 }
@@ -1389,7 +1421,7 @@ HLE_FORCE("_ZN2nn5audio16StopOutputStreamEPNS0_16OutputStreamTypeE", "stop the s
 HLE_FORCE("_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE", "drop the frames not yet played", void, h_os_Purge, void *g) {
     ostream *o = os_of(g);
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);   // the released queue holds every block from here on, room for the pending ones too
-    pthread_mutex_lock(&g_aos_lock); au_release_pending(ao(o->key)); pthread_mutex_unlock(&g_aos_lock);
+    pthread_mutex_lock(&g_aos_lock); au_flush_locked(ao(o->key)); pthread_mutex_unlock(&g_aos_lock);
     pthread_mutex_lock(&o->m); os_reclaim(o); pthread_mutex_unlock(&o->m);
 }
 HLE_FORCE("_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", "close the stream's output", void, h_os_Close, void *g) {
@@ -1443,7 +1475,8 @@ typedef struct { int64_t a, b, c; } os_stats;
 HLE_FORCE("_ZN2nn5audio25GetOutputStreamStatisticsEPNS0_16OutputStreamTypeEb", "stream statistics: none kept", os_stats, h_os_Stats, void *g, bool reset) {
     (void)g; (void)reset; os_stats s = {0}; return s;
 }
-// SDK 20+/21/22 input streams (polling and event-based). The host opens a capture queue only when the player enabled the microphone and macOS granted access.
+// SDK 20+/21/22 input streams (polling and event-based). The Switch 2's built-in microphone (RawAudioIn) is always listed;
+// the host opens live capture only when the player enabled the microphone and macOS granted access, and a muted stream otherwise.
 enum { ISTREAM_NAME = 0x40 };   // nn::audio::InputStreamName: 64 bytes (0x3f chars + NUL; InputStreamImpl::GetName, SDK 20.5)
 typedef struct {
     dm_audio_input_stream *stream;
@@ -1485,16 +1518,25 @@ static void *istream_worker(void *p) {
     }
     return NULL;
 }
+// A Switch 2 lists its built-in microphone as RawAudioIn whether or not anything is plugged in;
+// Pikmin 4's Switch 2 program searches ListVirtualInputDevices for that name and aborts when absent (main+0x3f7ed64).
+static const char VDEV_IN[] = "RawAudioIn";
+static void in_devname(char out[DM_AUDIO_INPUT_NAME_SIZE]) {
+    memset(out, 0, DM_AUDIO_INPUT_NAME_SIZE);
+    memcpy(out, VDEV_IN, sizeof VDEV_IN);
+}
+static int is_dev_name(const char *n) { return n && !strncmp(n, VDEV_IN, DM_AUDIO_INPUT_NAME_SIZE); }
 static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int frames, int threshold, int has_event) {
     if (!g || !dev || !fmt || objmap_get(g)) return RES_FAIL;
     if (has_event && (!ev || threshold < 0 || threshold > frames)) return RES_FAIL;
-    if (strncmp(dev, DM_AUDIO_INPUT_DEVICE, sizeof DM_AUDIO_INPUT_DEVICE)) return RES_FAIL;
+    if (!is_dev_name(dev)) return RES_FAIL;
     os_format f; memcpy(&f, fmt, sizeof f);
     if (!is_format_ok(&f) || frames <= 0) {
         LOG("audio input: OpenInputStream failed (format=%d channels=%d rate=%d capacity=%d)", f.format, f.channels, f.rate, frames);
         return RES_FAIL;
     }
-    dm_audio_input_stream *stream = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, DM_AUDIO_INPUT_CHANNELS, RATE, frames);
+    int muted = !dm_audio_input_available();
+    dm_audio_input_stream *stream = (muted ? dm_audio_input_open_muted : dm_audio_input_open)(DM_AUDIO_INPUT_PCM16, DM_AUDIO_INPUT_CHANNELS, RATE, frames);
     if (!stream) {
         LOG("audio input: OpenInputStream failed (format=%d channels=%d rate=%d capacity=%d)", f.format, f.channels, f.rate, frames);
         return RES_FAIL;
@@ -1517,37 +1559,37 @@ static Result is_open(void *g, void *ev, const char *dev, const void *fmt, int f
         dm_audio_input_set_notify(stream, istream_on_data, is);
     }
     objmap_put(g, is);
-    LOG("audio input: OpenInputStream accepted (format=%d channels=%d rate=%d capacity=%d%s)",
-        f.format, f.channels, f.rate, frames, ev ? ", event" : "");
+    LOG("audio input: OpenInputStream accepted (format=%d channels=%d rate=%d capacity=%d%s%s)",
+        f.format, f.channels, f.rate, frames, ev ? ", event" : "", muted ? ", muted" : "");
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list an input device without prompting; the Mac launcher requests permission before play", int, h_is_List, void *names, int n) {
-    if (!names || n <= 0 || !dm_audio_input_available()) return 0;
-    dm_audio_input_device_name(names);
-    LOG("audio input: ListVirtualInputDevices returns 1 virtual device");
+HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list the Switch 2's built-in microphone without prompting; packed launchers request permission before play", int, h_is_List, void *names, int n) {
+    if (!names || n <= 0) return 0;
+    in_devname(names);
+    static _Atomic int once;
+    if (!atomic_exchange_explicit(&once, 1, memory_order_relaxed))
+        LOG("audio input: ListVirtualInputDevices returns 1 device (%s%s)", VDEV_IN, dm_audio_input_available() ? "" : ", muted");
     return 1;
 }
-HLE_FORCE("_ZN2nn5audio28GetDefaultVirtualInputDeviceEPNS0_15AudioDeviceNameE", "connect to auddmg:u; the host default virtual input device name when available", void, h_is_DefaultDev, char *name) {
+HLE_FORCE("_ZN2nn5audio28GetDefaultVirtualInputDeviceEPNS0_15AudioDeviceNameE", "connect to auddmg:u; the Switch 2's built-in microphone name", void, h_is_DefaultDev, char *name) {
     if (!name) return;
-    if (dm_audio_input_available()) dm_audio_input_device_name(name);
-    else memset(name, 0, DM_AUDIO_INPUT_NAME_SIZE);
+    in_devname(name);
 }
-HLE_FORCE("_ZN2nn5audio26GetTrueRawAudioInputDeviceEPNS0_15AudioDeviceNameE", "return the host default microphone name", void, h_is_RawDevice, char *name) {
+HLE_FORCE("_ZN2nn5audio26GetTrueRawAudioInputDeviceEPNS0_15AudioDeviceNameE", "return the Switch 2's built-in microphone name", void, h_is_RawDevice, char *name) {
     if (!name) return;
-    if (dm_audio_input_available()) dm_audio_input_device_name(name);
-    else memset(name, 0, DM_AUDIO_INPUT_NAME_SIZE);
+    in_devname(name);
 }
-HLE_FORCE("_ZN2nn5audio31GetVirtualInputDevicePropertiesEPNS0_23VirtualDevicePropertiesERKNS0_15AudioDeviceNameE", "connect to auddmg:u; the host virtual input device properties when available",
+HLE_FORCE("_ZN2nn5audio31GetVirtualInputDevicePropertiesEPNS0_23VirtualDevicePropertiesERKNS0_15AudioDeviceNameE", "connect to auddmg:u; the Switch 2's built-in microphone properties",
           Result, h_is_Props, vdev_props *p, const char *name) {
-    if (!p || !name || !dm_audio_input_available() || strncmp(name, DM_AUDIO_INPUT_DEVICE, DM_AUDIO_INPUT_NAME_SIZE)) return RES_FAIL;
+    if (!p || !is_dev_name(name)) return RES_FAIL;
     memset(p, 0, sizeof *p);
-    dm_audio_input_device_name(p->name);
+    in_devname(p->name);
     p->min_ns = OS_MIN_NS;
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn5audio41IsVirtualInputDeviceStreamFormatSupportedERKNS0_15AudioDeviceNameERKNS0_12StreamFormatE", "connect to auddmg:u; 48 kHz mono/stereo PCM16/float when the microphone is available",
+HLE_FORCE("_ZN2nn5audio41IsVirtualInputDeviceStreamFormatSupportedERKNS0_15AudioDeviceNameERKNS0_12StreamFormatE", "connect to auddmg:u; 48 kHz mono/stereo PCM16/float for the built-in microphone",
           bool, h_is_FmtSupported, const char *name, const void *fmt) {
-    if (!name || !fmt || !dm_audio_input_available() || strncmp(name, DM_AUDIO_INPUT_DEVICE, DM_AUDIO_INPUT_NAME_SIZE)) return false;
+    if (!fmt || !is_dev_name(name)) return false;
     os_format f; memcpy(&f, fmt, sizeof f);
     return is_format_ok(&f);
 }
@@ -1625,7 +1667,7 @@ HLE_FORCE("_ZN2nn5audio20GetInputStreamFormatEPKNS0_15InputStreamTypeE", "input 
 }
 // The rest of the input stream calls. The SDK passes them to the stream's Impl pointer, which is null for a type that never opened (sdk+0x1f7040 reads [Impl+0x340] first: SIGSEGV at address 0x340),
 // and only GetInputStreamState answers a null Impl itself (0, closed; sdk+0x1f6020). The Legend of Zelda: Ocarina of Time asks the state of its two microphone streams, purges them when they are not
-// started (main+0x336ee7c, the crash when a song is played), and reads their statistics each update (main+0x336d5d4); it opens them only when a virtual input device is listed, so it can use these calls even if the microphone is off.
+// started (main+0x336ee7c, the crash when a song is played), and reads their statistics each update (main+0x336d5d4).
 // For an unopened stream the state is closed, purge does nothing, statistics and frame counts are zero, and the gain is 1.
 HLE_FORCE("_ZN2nn5audio19GetInputStreamStateEPKNS0_15InputStreamTypeE", "input stream state: closed, stopped or started", int, h_is_State, const void *g) {
     istream *is = objmap_get(g); return is ? dm_audio_input_state(is->stream) : DM_AUDIO_INPUT_CLOSED;

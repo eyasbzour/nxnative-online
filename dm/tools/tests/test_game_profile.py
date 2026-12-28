@@ -1,5 +1,5 @@
-# dm/games/game.py's profile-key validation, on a synthetic profile: pso_gpu (the GPU architectures the app's offline pipeline archive is made for, beside pso_mtl4) takes, none and no others,
-# and a profile without the key generates its header unchanged; the game's upscaler shaders (the launcher's Game's upscaler) are the compute shaders its shader map found in an NDSR pack, under any name or container
+# dm/games/game.py's profile-key validation, on a synthetic profile: retired keys (pso_mtl4, pso_gpu) are ignored with a stderr notice without emitting DM_GAME_PSO_MTL4,
+# and a profile without them generates its header cleanly; the game's upscaler shaders (the launcher's Game's upscaler) are the compute shaders its shader map found in an NDSR pack, under any name or container
 from pathlib import Path
 import os
 import subprocess
@@ -14,30 +14,36 @@ TSV = ('title_id\t' + ID + '\nname\tTest\nprogram_id\t' + ID + '\nmodules\tmain\
        'mem_reserve\t0x100000\nmem_alias\t0x100000\nmem_stack\t0x100000\napp_pool\t0x100000\n')
 
 
-def header(rows):
-    """game.py header of a synthetic profile with these extra rows: (exit code, its output)"""
+def header_with_text(rows):
+    """game.py header of a synthetic profile with these extra rows: (exit code, its output, generated header text)"""
     with tempfile.TemporaryDirectory() as d:
         Path(d, ID).mkdir()
         (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
-        r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(Path(d, ID) / 'game.h')],
+        out_h = Path(d, ID) / 'game.h'
+        r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out_h)],
                            env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
-    return r.returncode, (r.stderr + r.stdout).strip()
+        text = out_h.read_text() if out_h.exists() else ''
+    return r.returncode, (r.stderr + r.stdout).strip(), text
 
 
-class PsoGPU(unittest.TestCase):
-    def test_valid_tokens(self):
-        for rows in ('', 'pso_mtl4\ton\npso_gpu\tg18p\n', 'pso_mtl4\ton\npso_gpu\tapplegpu_g19p\n',   # without the key: the header is made as before, no message
-                     'pso_mtl4\ton\npso_gpu\tg18p g19p\n', 'pso_mtl4\ton\npso_gpu\tg14s g15s g16s g17p\n'):
-            rc, out = header(rows)
-            self.assertEqual((rc, out), (0, ''), rows)
+def header(rows):
+    """game.py header of a synthetic profile with these extra rows: (exit code, its output)"""
+    rc, out, _ = header_with_text(rows)
+    return rc, out
 
-    def test_rejected_tokens(self):
-        for rows in ('pso_gpu\tnone\n',                     # none is not a value: absence of the key says no archive of its own
-                     'pso_mtl4\ton\npso_gpu\tg18p none\n', 'pso_gpu\tx g18p!\n', 'pso_gpu\tg14s g15s g16s g17p g18p\n',
-                     'pso_gpu\tapplegpu_g19p,x\n', 'pso_gpu\tg\n', 'pso_gpu\tapplegpu_none\n'):
-            rc, out = header(rows)
-            self.assertNotEqual(rc, 0, rows)
-            self.assertIn(': pso_gpu takes 1-4 whitespace-separated GPU architectures', out, rows)
+
+class RetiredPsoKeys(unittest.TestCase):
+    def test_without_keys_no_warning_or_macro(self):
+        rc, out, text = header_with_text('')
+        self.assertEqual((rc, out), (0, ''))
+        self.assertNotIn('DM_GAME_PSO_MTL4', text)
+
+    def test_retired_keys_are_ignored_with_notice(self):
+        for key, row in (('pso_mtl4', 'pso_mtl4\ton\n'), ('pso_gpu', 'pso_gpu\tg18p\n')):
+            rc, out, text = header_with_text(row)
+            self.assertEqual(rc, 0, row)
+            self.assertIn(f': {key} is ignored:', out, row)
+            self.assertNotIn('DM_GAME_PSO_MTL4', text, row)
 
 
 
@@ -129,28 +135,40 @@ class MemMapLimit(unittest.TestCase):
                                env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
             return r.returncode, out.read_text() if out.exists() else (r.stderr + r.stdout).strip()
 
-    def test_tristate_macro_and_validation(self):
-        for rows, want in (('', '-1'), ('mem_map_limit\ton\n', '1'), ('mem_map_limit\toff\n', '0')):
+    def test_retired_mem_map_limit_ignored_with_warning(self):
+        for rows in ('mem_map_limit\ton\n', 'mem_map_limit\toff\n'):
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, ID).mkdir()
+                (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+                out = Path(d, 'game.h')
+                r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
+                                   env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('mem_map_limit is ignored', r.stderr)
+                self.assertNotIn('DM_GAME_MEM_MAP_LIMIT', out.read_text())
+
+    def test_mem_39bit_macro_and_validation(self):
+        for rows, want in (('', '0'), ('mem_39bit\ton\n', '1'), ('mem_39bit\toff\n', '0')):
             rc, text = self.header_text(rows)
             self.assertEqual(rc, 0, text)
-            self.assertIn(f'#define DM_GAME_MEM_MAP_LIMIT {want}', text)
-        rc, out = self.header_text('mem_map_limit\tmaybe\n')
+            self.assertIn(f'#define DM_GAME_MEM_39BIT {want}', text)
+        rc, out = self.header_text('mem_39bit\tmaybe\n')
         self.assertNotEqual(rc, 0)
-        self.assertIn('mem_map_limit must be on or off: maybe', out)
+        self.assertIn('mem_39bit must be on or off: maybe', out)
 
-    def test_multi_program_header_keeps_tristate_type(self):
+    def test_multi_program_header_keeps_scalar_fields(self):
         other = '0400000000F0F001'
         with tempfile.TemporaryDirectory() as d:
             Path(d, ID).mkdir(); Path(d, other).mkdir()
             (Path(d, ID) / 'game.tsv').write_text(TSV + f'programs\t1={other}\n')
-            (Path(d, other) / 'game.tsv').write_text(TSV.replace(ID, other) + 'mem_map_limit\toff\n')
+            (Path(d, other) / 'game.tsv').write_text(TSV.replace(ID, other) + 'mem_39bit\ton\n')
             out = Path(d, 'game.h')
             r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
                                env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             text = out.read_text()
-            self.assertIn('.mem_map_limit = -1', text)
-            self.assertIn('.mem_map_limit = 0', text)
+            self.assertIn('.mem_39bit = 0', text)
+            self.assertIn('.mem_39bit = 1', text)
 
 
 class ShaderCovers(unittest.TestCase):
@@ -249,6 +267,65 @@ class SnowdropPools(unittest.TestCase):
             self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x80000000ull', text, gid)
             self.assertIn('#define DM_GAME_SNOWDROP_512K 0x20000000ull', text, gid)
             self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text, gid)
+
+
+class GamesDirParsing(unittest.TestCase):
+    def test_plain_json_and_single_colon_directory(self):
+        sys.path.insert(0, str(REPO / 'dm/games'))
+        import game
+        sep = os.pathsep
+        self.assertEqual(game.parse_games_dir(''), [])
+        self.assertEqual(game.parse_games_dir(f'/a{sep}/b'), [Path('/a'), Path('/b')])
+        self.assertEqual(game.join_games_dir(['/a', '', '/b', '/a']), f'/a{sep}/b')
+        colon = f'/tmp/Tomb Raider IV{sep}V{sep}VI/profile'
+        joined = game.join_games_dir([colon, '/other'])
+        self.assertTrue(joined.startswith('['), joined)
+        self.assertEqual(game.parse_games_dir(joined), [Path(colon), Path('/other')])
+        bracket = '[custom]/profile'
+        self.assertEqual(game.parse_games_dir(game.join_games_dir([bracket])), [Path(bracket)])
+        self.assertEqual(game.parse_games_dir(bracket), [Path(bracket)])   # malformed JSON falls back to plain path
+        with tempfile.TemporaryDirectory() as d:
+            odd = Path(d) / f'Tomb Raider IV{sep}V{sep}VI' / 'profile'
+            (odd / ID).mkdir(parents=True)
+            (odd / ID / 'game.tsv').write_text(TSV)
+            # Both a direct single-folder export (bring-up recipe) and a JSON-encoded list resolve cleanly.
+            for env_val in (str(odd), game.join_games_dir([odd, Path(d) / 'other'])):
+                with self.subTest(env_val=env_val):
+                    r = subprocess.run([sys.executable, str(GAME), 'dir', ID],
+                                       env={**os.environ, 'DM_GAMES_DIR': env_val}, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(Path(r.stdout.strip()).resolve(), (odd / ID).resolve())
+
+
+class RuntimeProfileTsv(unittest.TestCase):
+    def test_single_and_multi_program_profile_tsv(self):
+        with tempfile.TemporaryDirectory() as d:
+            p0, p1 = '0100000000000010', '0100000000000011'
+            (Path(d) / p0).mkdir(); (Path(d) / p1).mkdir()
+            (Path(d) / p0 / 'game.tsv').write_text(
+                TSV + f'programs\t1={p1}\nshared_font\tttf\n'
+                f'build\tv0\t1.0.0\tmain={"a" * 32}\n')
+            (Path(d) / p1 / 'game.tsv').write_text(
+                TSV.replace(ID, p1).replace('Test Game', 'Program One') + 'device_api\t53.313\n')
+            out = Path(d) / 'game_profile.tsv'
+            r = subprocess.run([sys.executable, str(GAME), 'profile', p0, str(out)],
+                               env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = out.read_text()
+            self.assertIn('[program 0]\n', text)
+            self.assertIn(f'id\t{p0}\n', text)
+            self.assertIn('shared_font_ttf\t1\n', text)
+            self.assertIn(f'display_version\t{"a" * 32}\t1.0.0\n', text)
+            self.assertIn('[program 1]\n', text)
+            self.assertIn(f'id\t{p1}\n', text)
+            self.assertIn('nvn_api_major\t53\n', text)
+            self.assertIn('nvn_api_minor\t313\n', text)
+            # Re-running keeps the file mtime untouched when unchanged.
+            mtime = out.stat().st_mtime_ns
+            r2 = subprocess.run([sys.executable, str(GAME), 'profile', p0, str(out)],
+                                env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(out.stat().st_mtime_ns, mtime)
 
 
 if __name__ == '__main__':

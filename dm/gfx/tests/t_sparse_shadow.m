@@ -16,6 +16,11 @@ uint64_t now_ns(void) { return bp_now(); }
 
 static int checks, failed;
 #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+static uint64_t g_race_commit_fence;
+static void commit_between_active_fence_reads(void) {
+    g_active_fence_between = NULL;
+    g_race_commit_fence = mtl_sub_commit();
+}
 
 static void init_pool(NVNdevice *dev, NVNmemoryPool *p, void *mem, size_t size, int flags) {
     NVNmemoryPoolBuilder b;
@@ -141,7 +146,7 @@ int main(void) {
     dispatch_semaphore_t started = dispatch_semaphore_create(0), finished = dispatch_semaphore_create(0);
     __block post_rec completion = {.n = 1, .ops = malloc(sizeof(post_op))};
     *completion.ops = (post_op){.kind = POST_SHADOW_WB, .addr = sh_va + waited_offset, .copy_end = sh_va + waited_offset + 1};
-    pthread_mutex_lock(&g_vp_mu);
+    os_unfair_lock_lock(&g_vp_mu);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         pthread_mutex_lock(&g_post_mu);
         dispatch_semaphore_signal(started);
@@ -151,7 +156,7 @@ int main(void) {
     dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
     long waiting = dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC));
     CHECK("completion waits for the sparse mutex", waiting != 0 && !atomic_load(&completion.claimed));
-    pthread_mutex_unlock(&g_vp_mu);
+    os_unfair_lock_unlock(&g_vp_mu);
     if (waiting) dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
     CHECK("completion publishes the GPU write without another submit", atomic_load(&completion.claimed) && p1_mem[waited_offset] == 0xC5);
 
@@ -199,6 +204,47 @@ int main(void) {
     CHECK("buffer texture init", h_nvnTextureInitialize(&t_buf, &tb));
     id<MTLTexture> mt_buf = tex_buffer((const tex_t *)&t_buf);
     CHECK("clipped buffer texture created", mt_buf != nil && mt_buf.width == (6 * pg) / 4);
+
+    // 4b. Buffer texture over completely unmapped pages of a sparse pool returns nil without RED_ONCE(37)
+    //     (callers bind the zero dummy), materializes once pages are mapped, drops cleanly on unmap, and
+    //     nvn_vpool_note() formats unmapped pages without a stray trailing '0'. An address outside any
+    //     pool still trips RED_ONCE(37).
+    {
+        NVNtexture t_unmap;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetDevice(&tb, &dev);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32UI);
+        h_nvnTextureBuilderSetSize1D(&tb, (int)((2 * pg) / 4));
+        h_nvnTextureBuilderSetStorage(&tb, &virt, (ptrdiff_t)(8 * pg));
+        CHECK("unmapped sparse buffer texture init", h_nvnTextureInitialize(&t_unmap, &tb));
+        uint64_t unmap_va = (uint64_t)(uintptr_t)(vbase + 8 * pg);
+        char note[256] = "";
+        nvn_vpool_note(unmap_va, note, sizeof note);
+        CHECK("nvn_vpool_note formats unmapped page without trailing zero",
+              strstr(note, "page not mapped, in no run") != NULL && strstr(note, "page not mapped0") == NULL);
+        CHECK("unmapped sparse address reported by nvn_vpool_unmapped", nvn_vpool_unmapped(unmap_va) == 1);
+        CHECK("unmapped sparse buffer texture returns nil with no RED_ONCE(37)",
+              tex_buffer((const tex_t *)&t_unmap) == nil && atomic_load(&g_red_once[37]) == 0);
+
+        map_req m_tbuf = { &phys1, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
+        CHECK("map pages under unmapped buffer texture", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_tbuf));
+        id<MTLTexture> mt_now = tex_buffer((const tex_t *)&t_unmap);
+        CHECK("buffer texture materializes after MapVirtual", mt_now != nil && mt_now.width == (2 * pg) / 4 && atomic_load(&g_red_once[37]) == 0);
+
+        map_req u_tbuf = { NULL, 0, (int64_t)(8 * pg), 2 * pg, 0, 0 };
+        CHECK("unmap pages under buffer texture", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&u_tbuf));
+        CHECK("sparse_buf_tex_refresh drops view on unmap without RED_ONCE(37)",
+              sparse_buf_tex_refresh((const tex_t *)&t_unmap, mt_now, mt_now) == nil && atomic_load(&g_red_once[37]) == 0);
+        CHECK("fresh tex_buffer after unmap returns nil without RED_ONCE(37)",
+              tex_buffer((const tex_t *)&t_unmap) == nil && atomic_load(&g_red_once[37]) == 0);
+
+        tex_t t_oob = *(const tex_t *)&t_unmap;
+        t_oob.mem = vbase + 16 * pg;   // past end of sparse pool reservation
+        CHECK("out-of-reservation address is not nvn_vpool_unmapped", nvn_vpool_unmapped((uint64_t)(uintptr_t)t_oob.mem) == 0);
+        CHECK("out-of-reservation buffer texture still trips RED_ONCE(37)",
+              tex_buffer(&t_oob) == nil && atomic_load(&g_red_once[37]) != 0);
+    }
 
     // 5. tex_from_storage allows NVN_TEXTURE_FLAGS_IMAGE on compressed formats (BC1) in sparse pool, rejects uncompressed
     h_nvnTextureBuilderSetDefaults(&tb);
@@ -277,6 +323,229 @@ int main(void) {
     CHECK("GPU write through remapped run completes", mtl_wait(mtl_sub_commit(), 5000000000ull));
     CHECK("remapped run writes back to the new source", p2_mem[0] == 0x75 && p1_mem[pg] == old_source);
     CHECK("unmap the remapped shadows", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&unmap));
+
+    // 6b. Unrelated pool write advances nvn_dirty_now() without advancing nvn_dirty_shadow_writes(),
+    // while a subsequent CPU write to the shadowed physical page still bumps nvn_dirty_shadow_writes() and syncs cleanly.
+    {
+        uint8_t *other_mem = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        NVNmemoryPool other_pool;
+        init_pool(&dev, &other_pool, other_mem, 2 * pg, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        map_req one = { &phys1, 0, (int64_t)(2 * pg), pg, 0, 0 };
+        CHECK("map one shadow for unrelated-fault skip check", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&one));
+        uint64_t d0 = nvn_dirty_now(), sw0 = nvn_dirty_shadow_writes();
+        nvn_dirty_protect(other_mem, pg);
+        other_mem[0] = 0x7a;   // unrelated pool (never shadowed)
+        CHECK("unrelated pool fault moved nvn_dirty_now without moving shadow_writes", nvn_dirty_now() > d0 && nvn_dirty_shadow_writes() == sw0);
+        nvn_shadow_sync();   // fast-path no-op
+        p1_mem[32] = 0x6c;
+        CHECK("shadowed physical page fault bumped shadow_writes", nvn_dirty_shadow_writes() > sw0);
+        nvn_shadow_sync();
+        CHECK("shadow sync copied updated byte after unrelated-fault skip", vbase[2 * pg + 32] == 0x6c);
+        CHECK("unmap shadow after unrelated-fault skip check", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&unmap));
+        h_nvnMemoryPoolFinalize(&other_pool);
+        munmap(other_mem, 2 * pg);
+    }
+
+    // 6c. Shadow snapshot reclamation (nvn_shadow_trim), exact g_sh_snap_bytes accounting, cold g_gml aging + unarmed writeback wake-up,
+    //     and g_gml coalescing + fast repeated gml_take at Cyberpunk-like scale (2,000 disjoint learned ranges).
+    {
+        uint64_t shb0 = 0, shs0 = 0;
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("snap bytes start at 0 with no shadows mapped", shb0 == 0 && shs0 == 0);
+
+        // Map two disjoint shadows with a gap: phys1 at +2*pg..+4*pg, phys2 at +6*pg..+8*pg
+        map_req two[2] = {
+            { &phys1, 0, (int64_t)(2 * pg), 2 * pg, 0, 0 },
+            { &phys2, 0, (int64_t)(6 * pg), 2 * pg, 0, 0 },
+        };
+        CHECK("map two disjoint shadows for snap trim and gml aging", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)two));
+        uint64_t va1 = (uint64_t)(uintptr_t)(vbase + 2 * pg);
+        uint64_t va2 = (uint64_t)(uintptr_t)(vbase + 6 * pg);
+
+        // Explicit GPU fill arms shadow 0; trim refuses while fence is in flight, then reclaims once completed + idle.
+        mtl_sub_begin();
+        mtl_sub_fill(va1, 64, 0xCAFEBABEu);
+        uint64_t f_fill = mtl_sub_commit();
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("GPU fill allocated snap bytes", shb0 == 4 * pg && shs0 >= pg);
+        CHECK("trim does not free snap while its fence is still in flight", nvn_shadow_trim(f_fill - 1, g_sub_serial + 500, 256) == 0);
+        CHECK("GPU fill completed", mtl_wait(f_fill, 5000000000ull));
+        CHECK("trim keeps recently armed snap before idle threshold", nvn_shadow_trim(g_done, g_sub_serial, 256) == 0);
+        uint64_t freed_snap = nvn_shadow_trim(g_done, g_sub_serial + 300, 256);
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("trim reclaimed completed idle snap bytes down to 0", freed_snap >= pg && shs0 == 0 && ((pool_t *)&virt)->vp->sh[0].snap == NULL);
+
+        // After snap reclamation, a CPU write syncs directly into shadow without losing the completed GPU fill.
+        p1_mem[512] = 0x5E;
+        mtl_sub_begin();
+        uint32_t w_fill = 0; memcpy(&w_fill, vbase + 2 * pg, 4);
+        CHECK("completed GPU fill survived snap trim + CPU sync", w_fill == 0xCAFEBABEu && vbase[2 * pg + 512] == 0x5E);
+        CHECK("CPU sync after snap trim keeps snap at 0", atomic_load(&g_sh_snap_bytes) == 0);
+        CHECK("post-trim submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // g_gml_insert_locked coalesces adjacent/overlapping intervals in sorted order.
+        pthread_mutex_lock(&g_gml_mu);
+        g_gml_n = 0; g_gml_over = 0; g_gml_stable = GML_STABLE; g_gml_gen++;
+        CHECK("insert va2 first", gml_insert_locked(va2, va2 + 2 * pg, g_sub_serial) == 1);
+        CHECK("insert second half of va1", gml_insert_locked(va1 + pg, va1 + 2 * pg, g_sub_serial) == 1);
+        CHECK("insert first half of va1 merges adjacently", gml_insert_locked(va1, va1 + pg, g_sub_serial) == 1 && g_gml_n == 2 && g_gml_lo[0] == va1 && g_gml_hi[0] == va1 + 2 * pg);
+        CHECK("re-inserting subrange returns 0 (already known)", gml_insert_locked(va1 + 64, va1 + 128, g_sub_serial) == 0 && g_gml_n == 2);
+        // Age va1 past GML_ARM_IDLE so va1 is cold while va2 stays hot.
+        g_gml_last_sub[0] = 1;
+        g_gml_last_sub[1] = g_sub_serial + 500;
+        g_gml_gen++;
+        pthread_mutex_unlock(&g_gml_mu);
+
+        // Advance sub serial so va1 is cold (> GML_ARM_IDLE) while va2 is hot.
+        g_sub_serial += 500;
+        mtl_sub_begin();
+        id<MTLBuffer> map2 = [g_dev newBufferWithLength:3 * DMSH_GMEM_MAP_ENTRY options:MTLResourceStorageModeShared];
+        uint64_t *t2 = map2.contents;
+        memset(t2, 0, map2.length);
+        t2[DMSH_GMEM_MAP_ENTRY / 8] = va1; t2[DMSH_GMEM_MAP_ENTRY / 8 + 1] = va1 + 2 * pg;
+        t2[2 * DMSH_GMEM_MAP_ENTRY / 8] = va2; t2[2 * DMSH_GMEM_MAP_ENTRY / 8 + 1] = va2 + 2 * pg;
+        (void)gml_take(map2);
+        CHECK("cold g_gml range was not armed while hot g_gml range was armed", ((pool_t *)&virt)->vp->sh[0].snap == NULL && ((pool_t *)&virt)->vp->sh[1].snap != NULL);
+        // Cold range va1 wakes up and writes on the GPU: writeback must still land in physical memory without dropping,
+        // and gml_read must refresh va1 back to hot so the next submission arms it.
+        ((uint32_t *)g_gml_last->b.contents)[0] = 1u << 1;
+        vbase[2 * pg + 2048] = 0xD3;
+        CHECK("cold wake-up submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        CHECK("unarmed cold shadow writeback still landed in physical memory", p1_mem[2048] == 0xD3);
+        mtl_sub_begin();
+        (void)gml_take(map2);
+        CHECK("cold g_gml range woke up to hot and armed on next submission", ((pool_t *)&virt)->vp->sh[0].snap != NULL);
+        CHECK("wake-up re-arm submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // Scale/dedup test: 2,000 disjoint learned g_gml ranges x 200 gml_take calls in one submission must
+        // snapshot/arm/note once (g_gml_snap_key unchanged after call 1) while still invalidating overlapping bound UBOs.
+        pthread_mutex_lock(&g_gml_mu);
+        g_gml_n = 0; g_gml_over = 0; g_gml_stable = GML_STABLE;
+        for (int i = 0; i < 2000; i++) {
+            uint64_t lo = 0x7000000000ull + (uint64_t)i * 0x100000ull;
+            gml_insert_locked(lo, lo + 0x40000ull, g_sub_serial);
+        }
+        pthread_mutex_unlock(&g_gml_mu);
+        mtl_sub_begin();
+        uint64_t target_ubo = 0x7000000000ull + 1500ull * 0x100000ull + 0x1000ull;
+        uint64_t miss_ubo = 0x7000000000ull + 1500ull * 0x100000ull + 0x80000ull;
+        S.ubo[0][3] = (p_bind_buf){ .addr = target_ubo, .size = 256 };
+        S.ubo[0][4] = (p_bind_buf){ .addr = miss_ubo, .size = 256 };
+        uint64_t ugen_hit0 = g_ubo_sgen[0][3], ugen_miss0 = g_ubo_sgen[0][4];
+        (void)gml_take(map2);
+        uint64_t snap_key_after_first = g_gml_snap_key;
+        for (int call = 1; call < 200; call++) (void)gml_take(map2);
+        CHECK("2000 learned g_gml ranges x 200 gml_take calls invalidated only overlapping UBO", g_ubo_sgen[0][3] > ugen_hit0 && g_ubo_sgen[0][4] == ugen_miss0);
+        CHECK("200 repeated gml_take calls in one submission reused snapshot/sbw/arm state", g_gml_snap_n == 2000 && g_gml_snap_key == snap_key_after_first && g_gml_arm_sub == g_sub_serial && g_gml_sbw_pgen == g_pend_gen);
+        S.ubo[0][3] = (p_bind_buf){0}; S.ubo[0][4] = (p_bind_buf){0};
+        CHECK("scale test submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // Reset g_gml and unmap both shadows; verify snap bytes return to 0.
+        pthread_mutex_lock(&g_gml_mu); g_gml_n = 0; g_gml_over = 0; g_gml_gen++; pthread_mutex_unlock(&g_gml_mu);
+        map_req unmap_all = { NULL, 0, (int64_t)(2 * pg), 6 * pg, 0, 0 };
+        CHECK("unmap all shadows after 6c", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&unmap_all));
+        nvn_shadow_stats(&shb0, &shs0);
+        CHECK("shadow and snap bytes both returned to 0", shb0 == 0 && shs0 == 0);
+    }
+
+    // 6d. In-flight GPU write coherence for wb_locked, nvn_shadow_sync, and fresh vshadow_map:
+    //   - wb_locked must call nvn_dirty_gpu_written on modified physical spans so other shadows and non-shadowed readers see it;
+    //   - nvn_shadow_sync must wait for overlapping in-flight GPU writes to e->src before copying and advancing e->stamp;
+    //   - a fresh vshadow_map (over == 0) while a GPU write to src is in flight must sync the completed bytes on the next submission.
+    {
+        // (1) wb_locked propagation to both a non-shadowed dirty span and a second misaligned shadow over phys1
+        map_req twin[2] = {
+            { &phys1, 0, (int64_t)(2 * pg), pg, 0, 0 },
+            { &phys1, 0, (int64_t)(6 * pg), pg, 0, 0 },
+        };
+        CHECK("map two misaligned shadows over the same physical page", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)twin));
+        uint64_t st_phys = nvn_dirty_now();
+        nvn_dirty_protect(p1_mem, pg);
+        mtl_sub_begin();
+        mtl_sub_fill((uint64_t)(uintptr_t)(vbase + 2 * pg), 64, 0x42424242u);
+        CHECK("GPU fill to shadow A completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        CHECK("wb_locked wrote back to physical memory and dirtied physical page",
+              p1_mem[0] == 0x42 && nvn_dirty_since(p1_mem, pg, st_phys) == 1);
+        mtl_sub_begin();   // nvn_shadow_sync propagates physical writeback to shadow B
+        uint32_t sb_val = 0; memcpy(&sb_val, vbase + 6 * pg, 4);
+        CHECK("wb_locked writeback propagated to second shadow mapping over same physical memory", sb_val == 0x42424242u);
+        CHECK("post-propagation submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
+        map_req unmap_twin[2] = {
+            { NULL, 0, (int64_t)(2 * pg), pg, 0, 0 },
+            { NULL, 0, (int64_t)(6 * pg), pg, 0, 0 },
+        };
+        CHECK("unmap twin shadows", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
+
+        // (2) In-flight OP_COPY_B2B into e->src racing nvn_shadow_sync AND racing a fresh vshadow_map (over == 0)
+        const size_t big_len = 16u << 20;
+        uint8_t *dsrc = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *ddst = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        uint8_t *ksrc = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK("allocated in-flight B2B test buffers", dsrc != MAP_FAILED && ddst != MAP_FAILED && ksrc != MAP_FAILED);
+        memset(dsrc, 0x11, big_len); memset(ddst, 0, big_len); memset(ksrc, 0xAB, 2 * pg);
+        NVNmemoryPool p_dsrc, p_ddst, p_ksrc;
+        init_pool(&dev, &p_dsrc, dsrc, big_len, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        init_pool(&dev, &p_ddst, ddst, big_len, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        init_pool(&dev, &p_ksrc, ksrc, 2 * pg, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+
+        // Zero both physical targets; map phys1 BEFORE Sub 1 (tests nvn_shadow_sync), leave phys2 unmapped until AFTER Sub 1 commits (tests fresh vshadow_map).
+        dm_guest_write_prepare(p1_mem, pg); memset(p1_mem, 0, pg);
+        dm_guest_write_prepare(p2_mem, pg); memset(p2_mem, 0, pg);
+        map_req m_p1 = { &phys1, 0, (int64_t)(2 * pg), pg, 0, 0 };
+        map_req m_p2 = { &phys2, 0, (int64_t)(6 * pg), pg, 0, 0 };
+        CHECK("map phys1 shadow before in-flight B2B", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p1));
+        CHECK("phys1 shadow starts zeroed", vbase[2 * pg] == 0);
+
+        enum { N_DUMMY = 6 };
+        uint8_t b2b_cmd[(N_DUMMY + 2) * 32 + 8];
+        size_t pos = 0;
+        op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
+        for (int i = 0; i < N_DUMMY; i++) {
+            uint64_t s = (uint64_t)(uintptr_t)dsrc, d = (uint64_t)(uintptr_t)ddst, n = big_len;
+            memcpy(b2b_cmd + pos, &hc, 8); memcpy(b2b_cmd + pos + 8, &s, 8); memcpy(b2b_cmd + pos + 16, &d, 8); memcpy(b2b_cmd + pos + 24, &n, 8); pos += 32;
+        }
+        uint64_t s1 = (uint64_t)(uintptr_t)ksrc, d1 = (uint64_t)(uintptr_t)p1_mem, n1 = pg;
+        uint64_t s2 = (uint64_t)(uintptr_t)ksrc, d2 = (uint64_t)(uintptr_t)p2_mem, n2 = pg;
+        memcpy(b2b_cmd + pos, &hc, 8); memcpy(b2b_cmd + pos + 8, &s1, 8); memcpy(b2b_cmd + pos + 16, &d1, 8); memcpy(b2b_cmd + pos + 24, &n1, 8); pos += 32;
+        memcpy(b2b_cmd + pos, &hc, 8); memcpy(b2b_cmd + pos + 8, &s2, 8); memcpy(b2b_cmd + pos + 16, &d2, 8); memcpy(b2b_cmd + pos + 24, &n2, 8); pos += 32;
+        memcpy(b2b_cmd + pos, &he, 8);
+
+        // Sub 1: commit WITHOUT waiting so the GPU copies into p1_mem and p2_mem are still in flight.
+        mtl_sub_begin();
+        mtl_exec(b2b_cmd);
+        uint64_t f_b2b = mtl_sub_commit();
+
+        // Map phys2 onto a fresh unmapped virtual range (over == 0) while Sub 1 is in flight.
+        CHECK("fresh vshadow_map during in-flight B2B succeeded", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
+
+        // Sub 2 immediately after Sub 1: nvn_shadow_sync must drain the overlapping GPU writes and populate BOTH shadows with 0xAB.
+        mtl_sub_begin();
+        CHECK("nvn_shadow_sync waited for in-flight B2B into existing shadow source", vbase[2 * pg] == 0xAB && vbase[3 * pg - 1] == 0xAB);
+        CHECK("nvn_shadow_sync synced completed B2B bytes into freshly mapped shadow", vbase[6 * pg] == 0xAB && vbase[7 * pg - 1] == 0xAB);
+        CHECK("Sub 1 and Sub 2 completed", mtl_wait(f_b2b, 5000000000ull) && mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        // (3) Commit landing between mtl_active_fence()'s reads during fresh vshadow_map:
+        // Sub 3 encodes B2B into p2_mem (b2b_flush stamps p2_mem while it still holds 0x00), then commits right inside mtl_active_fence().
+        CHECK("unmap in-flight B2B shadows before commit-between-reads test", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
+        mtl_drain();
+        dm_guest_write_prepare(p1_mem, pg); memset(p1_mem, 0, pg);
+        dm_guest_write_prepare(p2_mem, pg); memset(p2_mem, 0, pg);
+        mtl_sub_begin();
+        mtl_exec(b2b_cmd);
+        g_race_commit_fence = 0;
+        g_active_fence_between = commit_between_active_fence_reads;
+        CHECK("fresh vshadow_map with commit between mtl_active_fence reads succeeded", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
+        CHECK("commit-between-reads hook fired during vshadow_map", g_active_fence_between == NULL && g_race_commit_fence != 0);
+        mtl_sub_begin();
+        CHECK("nvn_shadow_sync synced completed B2B bytes after commit between mtl_active_fence reads",
+              p2_mem[0] == 0xAB && vbase[6 * pg] == 0xAB && vbase[7 * pg - 1] == 0xAB);
+        CHECK("commit-between-reads submissions completed", mtl_wait(g_race_commit_fence, 5000000000ull) && mtl_wait(mtl_sub_commit(), 5000000000ull));
+
+        CHECK("unmap in-flight B2B shadows", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
+        h_nvnMemoryPoolFinalize(&p_dsrc); h_nvnMemoryPoolFinalize(&p_ddst); h_nvnMemoryPoolFinalize(&p_ksrc);
+        mtl_drain();
+        munmap(dsrc, big_len); munmap(ddst, big_len); munmap(ksrc, 2 * pg);
+    }
 
     // 7. bind_handles_ex & BindTexturesDeferred >32 handles (49 handles)
     NVNcommandBuffer cmd; NVNmemoryPool cpool;

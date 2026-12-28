@@ -76,7 +76,9 @@ uint32_t dm_nextendo_friends_available(uint8_t *available,const void *uid) {
 }
 uint32_t dm_nextendo_friends_list(int *count,void *output,const void *uid,int offset,int capacity,const void *filter,bool ids_only) {
     if (count) *count=0;
-    if (!count || !filter || offset<0 || capacity<0 || capacity>DM_SOCIAL_FRIEND_MAX || (capacity&&!output) || !dm_net_nextendo_enabled()) return RES_FAIL;
+    // Offline, as Horizon: the local friend cache is empty and the query succeeds (Double Dragon & Kunio-kun: Retro Brawler Bundle aborts on a failure at start-up)
+    if (!dm_net_nextendo_enabled()) return RES_OK;
+    if (!count || !filter || offset<0 || capacity<0 || capacity>DM_SOCIAL_FRIEND_MAX || (capacity&&!output)) return RES_FAIL;
     uint8_t local_uid[16];
     if (!uid) { if (!dm_account_copy_uid(local_uid)) return RES_FAIL; uid=local_uid; }
     if (!dm_account_uid_exists(uid) || (!ids_only && !friend_layout())) return RES_FAIL;

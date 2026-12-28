@@ -18,10 +18,10 @@
 // Guest 32-bit address space regions inside [g_guest32_base, g_guest32_base + 4 GiB)
 #define ARM32_MOD_START        0x00400000u   // guest ELF32 modules (aligned to 64 KiB)
 #define ARM32_MOD_END          0x08000000u   // 124 MiB for modules
-#define ARM32_TLS_START        0x0A000000u   // guest TLS / ThreadLocalRegion pool (16 MiB)
+#define ARM32_TLS_START        0x09000000u   // guest TLS / ThreadLocalRegion pool (16 MiB)
 #define ARM32_TLS_SIZE         0x01000000u
-#define ARM32_AUX_START        0x0B000000u   // guest scratch/argv/env/movie input allocations (80 MiB: 0x0B000000..0x10000000)
-#define ARM32_AUX_SIZE         0x05000000u
+#define ARM32_AUX_START        0x0A000000u   // arm32_alloc_aux: argv, strings, movie input, helper stacks, system fonts (96 MiB: 0x0A000000..0x10000000)
+#define ARM32_AUX_SIZE         0x06000000u
 #define ARM32_STACK_START      0x10000000u   // Horizon stack region (256 MiB)
 #define ARM32_STACK_SIZE       0x10000000u
 #define ARM32_ALIAS_START      0x20000000u   // Horizon alias region (256 MiB)
@@ -42,8 +42,22 @@ typedef struct arm32_mod_desc {
     const uint32_t *tr_off;  // +0x10: byte offsets into tr_base, indexed by (guest_text_off >> 2)
     const char *name;        // +0x18: module name
     uint32_t image_size;     // +0x20: total mapped ELF32 image size (including bss)
-    uint32_t pad;            // +0x24
+    uint32_t thumb_count;    // +0x24: sorted (odd guest offset, translated offset) pairs after tr_off
 } arm32_mod_desc_t;
+
+// Thumb PCs include the state bit. Keep the dense ARM lookup unchanged.
+static inline uint8_t *arm32_thumb_target(const arm32_mod_desc_t *d, uint32_t pc) {
+    if (!d || !(pc & 1) || pc - d->guest_base >= d->text_size) return NULL;
+    const uint32_t *pairs = d->tr_off + d->text_size / 4;
+    uint32_t lo = 0, hi = d->thumb_count, key = pc - d->guest_base;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (pairs[2 * mid] == key) return d->tr_base + pairs[2 * mid + 1];
+        if (pairs[2 * mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
 #endif
 
 // Per-thread CPU state (pointer held in x19 during translated execution).
